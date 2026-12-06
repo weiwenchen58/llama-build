@@ -14,7 +14,7 @@
 
 ## 构建输入和验证边界
 
-- llama.cpp：149f5641b931aaf33697d70f9abc90c3e5300247
+- llama.cpp `b12977`（`1579b02545274244eb159d204218d8dfab37baf0`），包含 Qwen4-35B-A3B 支持
 - LLGuidance：d795912fedc7d393de740177ea9ea761e7905774，由上述官方源码固定
 - CUDA 13.0.2；MSVC 14.44；Rust 1.91.1
 - CMake 3.31.10；Ninja 1.13.0；Windows 2022 runner

@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref == 'refs/heads/codex/runtime-tool-formats' }}
 
 env:
-  LLAMA_REF: 149f5641b931aaf33697d70f9abc90c3e5300247
+  LLAMA_REF: 1579b02545274244eb159d204218d8dfab37baf0
   LLGUIDANCE_REF: d795912fedc7d393de740177ea9ea761e7905774
   CUDA_VERSION: 13.0.2
   RUSTUP_TOOLCHAIN: 1.91.1-x86_64-pc-windows-msvc
@@ -348,7 +348,8 @@ jobs:
           } | Set-Content logs/package-SHA256SUMS.txt
           Copy-Item logs/package-SHA256SUMS.txt package/SHA256SUMS.txt
           $variant = if ($env:NATIVE_TOOL_GRAMMAR -eq 'true') { '-native-parser' } else { '' }
-          $zipName = "llama-149f5641-win-x64-cuda13.0.2-llguidance$variant-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
+          $llamaShort = $env:LLAMA_REF.Substring(0, 8)
+          $zipName = "llama-$llamaShort-win-x64-cuda$env:CUDA_VERSION-llguidance$variant-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
           Compress-Archive -Path package/* -DestinationPath "dist/$zipName" -CompressionLevel Optimal
           "{0}  {1}" -f (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant(), $zipName |
             Set-Content "dist/$zipName.sha256"

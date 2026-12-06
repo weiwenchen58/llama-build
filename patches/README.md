@@ -7,7 +7,7 @@ second description of the model format. `native_tool_format` is rejected.
 
 Pinned sources:
 
-- llama.cpp `149f5641b931aaf33697d70f9abc90c3e5300247`
+- llama.cpp `b12977` (`1579b02545274244eb159d204218d8dfab37baf0`)
 - LLGuidance `d795912fedc7d393de740177ea9ea761e7905774`
 
 Apply both patches. CMake applies the Rust patch to the actual Cargo source.
