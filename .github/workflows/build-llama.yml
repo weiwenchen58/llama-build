@@ -161,7 +161,7 @@ jobs:
           }
           $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
           # No GPU driver, profiler, IDE integration, or full CUDA installer needed.
-          $components = 'cuda_cccl', 'cuda_crt', 'cuda_cudart', 'cuda_nvcc', 'libnvvm', 'libcublas'
+          $components = 'cuda_cccl', 'cuda_crt', 'cuda_cudart', 'cuda_nvcc', 'cuda_nvml_dev', 'libnvvm', 'libcublas'
           foreach ($name in $components) {
             $component = $manifest.$name.'windows-x86_64'
             $zipPath = Join-Path $downloadDir "$name.zip"
@@ -183,6 +183,7 @@ jobs:
               Copy-Item -Destination $licenseDir
           }
           if (-not (Test-Path "$cudaDir/bin/nvcc.exe")) { throw 'nvcc.exe missing' }
+          if (-not (Test-Path -LiteralPath "$cudaDir/include/nvml.h" -PathType Leaf)) { throw 'CUDA NVML header missing' }
           "CUDA_PATH=$cudaDir" >> $env:GITHUB_ENV
           "$cudaDir/bin" >> $env:GITHUB_PATH
 
