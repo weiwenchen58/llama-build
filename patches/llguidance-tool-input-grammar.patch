@@ -17,11 +17,15 @@ index 1eb234a..a9540f7 100644
      // pub options: LLGuidanceOptions,
  }
 diff --git a/parser/src/earley/from_guidance.rs b/parser/src/earley/from_guidance.rs
-index 734ca86..3cfe7b9 100644
+index 734ca86..f2d1fcc 100644
 --- a/parser/src/earley/from_guidance.rs
 +++ b/parser/src/earley/from_guidance.rs
-@@ -22,15 +22,15 @@ impl CompileCtx {
-     fn run_one(&mut self, input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
+@@ -19,18 +19,18 @@ struct CompileCtx {
+ }
+
+ impl CompileCtx {
+-    fn run_one(&mut self, input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
++    fn run_one(&mut self, mut input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
          let builder = std::mem::take(&mut self.builder).unwrap();
  
 -        let res = if let Some(lark) = input.lark_grammar {
@@ -39,14 +43,18 @@ index 734ca86..3cfe7b9 100644
              }
              #[cfg(not(feature = "lark"))]
              {
-@@ -38,11 +38,22 @@ impl CompileCtx {
+@@ -38,11 +38,26 @@ impl CompileCtx {
                  bail!("lark_grammar is not supported in this build")
              }
          } else if let Some(json_schema) = input.json_schema {
 -            JsonCompileOptions::default().json_to_llg_with_overrides(builder, json_schema)?
 +            match input.tool_input_mode.as_deref() {
 +                None => JsonCompileOptions::default().json_to_llg_with_overrides(builder, json_schema)?,
-+                Some("raw") => crate::json::compiler::raw_string_to_llg(builder, json_schema)?,
++                Some("raw") => crate::json::compiler::raw_string_to_llg(builder, json_schema, None)?,
++                Some("native_text") => {
++                    let stop = input.tool_input_stop.take().ok_or_else(|| anyhow::anyhow!("missing text delimiter"))?;
++                    crate::json::compiler::raw_string_to_llg(builder, json_schema, Some(&stop))?
++                }
 +                _ => bail!("JSON schema only supports raw string mode or ordinary JSON"),
 +            }
          } else {
@@ -164,16 +172,16 @@ index 9632d2e..6fe4e31 100644
          Grammar {
              name,
 diff --git a/parser/src/json/compiler.rs b/parser/src/json/compiler.rs
-index f505e15..d899cd5 100644
+index f505e15..ddd7547 100644
 --- a/parser/src/json/compiler.rs
 +++ b/parser/src/json/compiler.rs
-@@ -60,6 +60,30 @@ struct Compiler {
+@@ -60,6 +60,69 @@ struct Compiler {
      string_cache: Option<NodeRef>,
  }
  
 +/// Reuse JSON Schema string normalization, patterns, enums and length checks,
 +/// but expose decoded UTF-8 for a native unescaped parameter value.
-+pub(crate) fn raw_string_to_llg(builder: GrammarBuilder, schema: Value) -> Result<GrammarResult> {
++pub(crate) fn raw_string_to_llg(builder: GrammarBuilder, schema: Value, native_stop: Option<&str>) -> Result<GrammarResult> {
 +    let options = JsonCompileOptions::default();
 +    let built = build_schema(schema, &options)?;
 +    if !built.warnings.is_empty() { bail!("raw schema has unsupported constraints: {:?}", built.warnings); }
@@ -184,11 +192,50 @@ index f505e15..d899cd5 100644
 +                RegexAst::JsonQuote(inner, _) => Ok(*inner),
 +                _ => bail!("expected a quoted string schema"),
 +            },
-+            Schema::AnyOf(options) => Ok(RegexAst::Or(options.iter().map(|s| regex(compiler, s)).collect::<Result<Vec<_>>>()?)),
++            Schema::AnyOf(options) => {
++                // Same intersection semantics as process_any_of for JSON-encoded strings.
++                let mut alternatives = Vec::new();
++                for option in options {
++                    match regex(compiler, option) {
++                        Ok(rx) => alternatives.push(rx),
++                        Err(e) if e.is::<UnsatisfiableSchemaError>() => continue,
++                        Err(e) => return Err(e),
++                    }
++                }
++                if alternatives.is_empty() {
++                    return Err(anyhow!(UnsatisfiableSchemaError {
++                        message: "No satisfiable raw string alternatives".to_string(),
++                    }));
++                }
++                Ok(RegexAst::Or(alternatives))
++            }
++            Schema::Unsatisfiable(reason) => Err(anyhow!(UnsatisfiableSchemaError {
++                message: reason.clone(),
++            })),
 +            _ => bail!("raw schema must resolve to strings; references and other value types require JSON encoding"),
 +        }
 +    }
-+    let rx = regex(&compiler, &built.schema)?;
++    let mut rx = regex(&compiler, &built.schema)?;
++    if let Some(stop) = native_stop {
++        // A free-text field ends at the first delimiter. Also exclude suffixes
++        // that would complete one early when the closing delimiter is appended.
++        if stop.is_empty() || stop.len() > 63 { bail!("invalid native text delimiter"); }
++        // The schema already checks UTF-8. Match bytes here so a complete stop
++        // kills the branch immediately even for large maxLength values.
++        let any = RegexAst::Not(Box::new(RegexAst::NoMatch));
++        let mut collisions = vec![RegexAst::Concat(vec![
++            any.clone(), RegexAst::Literal(stop.to_string()), any.clone(),
++        ])];
++        for (i, _) in stop.char_indices().skip(1) {
++            if stop.starts_with(&stop[i..]) {
++                collisions.push(RegexAst::Concat(vec![any.clone(), RegexAst::Literal(stop[..i].to_string())]));
++            }
++        }
++        rx = RegexAst::And(vec![rx, RegexAst::Not(Box::new(RegexAst::Or(collisions)))]);
++        // Consume the delimiter in this lexeme. A greedy free-text lexeme alone
++        // would commit a partial closing marker as text before seeing its end.
++        rx = RegexAst::Concat(vec![rx, RegexAst::Literal(stop.to_string())]);
++    }
 +    let id = compiler.builder.add_grammar(LLGuidanceOptions::default(), RegexAst::NoMatch)?;
 +    let root = compiler.ast_lexeme(rx)?;
 +    compiler.builder.set_start_node(root);

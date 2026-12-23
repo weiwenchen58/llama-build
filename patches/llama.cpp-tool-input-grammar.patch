@@ -1,5 +1,5 @@
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..5335357c444664f7c51ca2a952bc778f685c8c4e 100644
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..2b4bde83e00522fc1b156324d88fc16061c1b109 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -65,6 +65,7 @@ add_library(${TARGET}
@@ -45,7 +45,7 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..5335357c444664f7c51ca2a952bc778f
      target_link_libraries(${TARGET} PRIVATE llguidance)
      if (WIN32)
 -        target_link_libraries(${TARGET} PRIVATE ws2_32 userenv ntdll bcrypt)
-+        target_link_libraries(llguidance INTERFACE ws2_32 userenv ntdll bcrypt)
++        target_link_libraries(llguidance INTERFACE ws2_32 userenv ntdll bcrypt synchronization)
      endif()
  endif()
  
@@ -139,10 +139,10 @@ index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..3dd05a8bb174232cb4777c13222c44f5
      static constexpr const char * TOOL_ARG_CLOSE = "tool-arg-close";
 diff --git a/common/chat-tool-grammar.cpp b/common/chat-tool-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a52a70c311
+index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be21731dda061
 --- /dev/null
 +++ b/common/chat-tool-grammar.cpp
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,1070 @@
 +#include "chat-peg-parser.h"
 +#include "chat-auto-parser.h"
 +#include "parsers/parsers.h"
@@ -153,12 +153,124 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +#include <set>
 +#include <tuple>
 +#include <cctype>
++#include <climits>
++#include <cmath>
 +#include <algorithm>
 +#ifdef LLAMA_USE_LLGUIDANCE
 +#include "llguidance.h"
 +#endif
 +
 +using json = common_json;
++
++static void require_constraints_map(const json & value, const std::string & path) {
++    if (!value.is_object() || value.empty()) {
++        throw std::invalid_argument(path + " must be a nonempty object");
++    }
++}
++
++void common_chat_set_tool_parameter_constraints(std::vector<common_chat_tool> & tools, const json & constraints) {
++    require_constraints_map(constraints, "tool_parameter_constraints");
++    for (const auto & [name, fields] : constraints.items()) {
++        const auto matches = [&](const common_chat_tool & t) { return t.name == name; };
++        if (std::count_if(tools.begin(), tools.end(), matches) != 1) {
++            throw std::invalid_argument("tool_parameter_constraints: expected exactly one tool named " + name);
++        }
++        auto & tool = *std::find_if(tools.begin(), tools.end(), matches);
++        if (!tool.input_grammar.empty()) {
++            throw std::invalid_argument("tool_parameter_constraints: cannot also use input_grammar on " + name);
++        }
++        require_constraints_map(fields, "tool_parameter_constraints." + name);
++        tool.parameter_constraints = fields;
++    }
++}
++
++// The pinned compiler converts numeric literals to f64.
++static bool safe_number(const json & value) {
++    return value.is_number() && std::abs(value.get<double>()) <= 9007199254740991.0;
++}
++
++static bool scalar_matches(const json & value, const std::string & type) {
++    return (type == "string"  && value.is_string()) ||
++           (type == "boolean" && value.is_boolean()) ||
++           (type == "integer" && value.is_number_integer() && safe_number(value)) ||
++           (type == "number"  && safe_number(value)) ||
++           (type == "null"    && value.is_null());
++}
++
++// JSON Schema may ignore unknown keywords or keywords on the wrong type.
++// Check the vocabulary here and let LLGuidance compile the intersection.
++static void constrain_parameter(json & schema, const json & rules, const std::string & path, size_t depth = 0) {
++    require_constraints_map(rules, path);
++    if (depth > 64 || !schema.is_object() || !schema.contains("type") || !schema.at("type").is_string()) {
++        throw std::invalid_argument(path + ": expected a declared parameter with one explicit type");
++    }
++    const auto type = schema.at("type").get<std::string>();
++    json extra = json::object();
++    for (const auto & [key, value] : rules.items()) {
++        const auto field = path + "." + key;
++        if (type == "object" && key == "properties") {
++            require_constraints_map(value, field);
++            for (const auto & [name, constraints] : value.items()) {
++                if (!schema.contains("properties") || !schema.at("properties").contains(name)) {
++                    throw std::invalid_argument(field + ": undeclared parameter " + name);
++                }
++                constrain_parameter(schema.at("properties").at(name), constraints, field + "." + name, depth + 1);
++            }
++            continue;
++        }
++        if (type == "array" && key == "items" && schema.contains("items") && !schema.contains("prefixItems")) {
++            constrain_parameter(schema.at("items"), value, field, depth + 1);
++            continue;
++        }
++        const bool count = value.is_number_integer() && value.get<double>() >= 0 && value.get<double>() <= INT_MAX;
++        const bool array_size = type == "array" && (key == "minItems" || key == "maxItems");
++        const bool text_size = type == "string" && (key == "minLength" || key == "maxLength");
++        if ((array_size || text_size) && count) {
++            const auto n = value.get<int>(), old = schema.value(key, n);
++            const int bound = key == "minItems" || key == "minLength" ? std::max(old, n) : std::min(old, n);
++            // LLGuidance expands finite array bounds before checking grammar size.
++            // Apply the native codec's budget before compiling the schema.
++            if (array_size && bound > 1024) {
++                throw std::invalid_argument(field + ": array bound exceeds 1024");
++            }
++            schema[key] = bound;
++            continue;
++        }
++        if ((key == "allOf" || key == "anyOf" || key == "oneOf") && type != "array" && type != "object" &&
++                value.is_array() && !value.empty()) {
++            json branches = json::array();
++            for (const auto & branch : value) {
++                json part = {{"type", type}};
++                constrain_parameter(part, branch, field, depth + 1);
++                branches.push_back(part);
++            }
++            extra[key] = std::move(branches);
++            continue;
++        }
++        bool valid = false;
++        if (key == "enum") {
++            valid = value.is_array() && !value.empty();
++            if (valid) {
++                for (const auto & option : value) { valid &= scalar_matches(option, type); }
++            }
++        } else if (key == "const") {
++            valid = scalar_matches(value, type);
++        } else if (type == "string") {
++            // The upstream "unknown" test format matches every string.
++            valid = value.is_string() && (key == "pattern" || (key == "format" && value != "unknown"));
++        } else if (type == "integer" || type == "number") {
++            valid = safe_number(value) && (key == "minimum" || key == "maximum" ||
++                    key == "exclusiveMinimum" || key == "exclusiveMaximum" ||
++                    (key == "multipleOf" && value.get<double>() > 0));
++        }
++        if (!valid) { throw std::invalid_argument(field + ": invalid or unsupported constraint for " + type); }
++        extra[key] = value;
++    }
++    if (!extra.empty()) {
++        if (!schema.contains("allOf")) { schema["allOf"] = json::array(); }
++        schema.at("allOf").push_back(extra);
++    }
++}
 +
 +static std::string codepoint(uint32_t value) {
 +    char buffer[20];
@@ -235,6 +347,7 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +    size_t visits = 0;
 +    bool allow_plain;
 +    bool parallel;
++    bool parameter_constraints = false;
 +#ifdef LLAMA_USE_LLGUIDANCE
 +    LlgTokenizer * byte_tokenizer = nullptr;
 +#endif
@@ -342,8 +455,8 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +        return name;
 +    }
 +
-+    bool raw_encoding_is_lossless(const json & definition, const context & ctx) {
 +#ifdef LLAMA_USE_LLGUIDANCE
++    LlgConstraintInit byte_init() {
 +        if (!byte_tokenizer) {
 +            std::vector<uint32_t> lengths(257, 1);
 +            std::vector<uint8_t> bytes;
@@ -360,6 +473,31 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +        }
 +        LlgConstraintInit init;
 +        llg_constraint_init_set_defaults(&init, byte_tokenizer);
++        return init;
++    }
++#endif
++
++    void constrain(const common_chat_tool & tool) {
++        parameter_constraints = true;
++        auto & schema = parameters.at(tool.name);
++        const auto path = "tool_parameter_constraints." + tool.name;
++        constrain_parameter(schema, json{{"properties", tool.parameter_constraints}}, path);
++#ifdef LLAMA_USE_LLGUIDANCE
++        auto init = byte_init();
++        for (const auto & field : tool.parameter_constraints.items()) {
++            // Check optional fields separately. An impossible field could otherwise be omitted.
++            const auto & parameter = schema.at("properties").at(field.key());
++            char error[2048] = {};
++            if (llg_validate_grammar(&init, "json", parameter.dump().c_str(), error, sizeof(error)) != 0) {
++                throw std::invalid_argument(path + "." + field.key() + ": " + error);
++            }
++        }
++#endif
++    }
++
++    bool raw_encoding_is_lossless(const json & definition, const context & ctx) {
++#ifdef LLAMA_USE_LLGUIDANCE
++        auto init = byte_init();
 +        const auto json_grammar = json{{"grammars", json::array({definition})}}.dump();
 +        std::unique_ptr<LlgMatcher, decltype(&llg_free_matcher)> matcher(
 +            llg_new_matcher(&init, "llguidance", json_grammar.c_str()), llg_free_matcher);
@@ -911,6 +1049,23 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +            }
 +        }
 +        if (auto through = std::get_if<common_peg_until_parser>(&value); through && through->include) {
++            // Keep ordinary text up to its first native closing marker. Explicit
++            // candidate languages and Lark still require a lossless encoding.
++            auto tag = std::get_if<common_peg_tag_parser>(&source.get(through->content));
++            if (parameter_constraints && !ctx.argument.empty() && !bodies.count(ctx.tool) &&
++                    tag && tag->tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE && ctx.forbidden_prefixes.empty() &&
++                    !through->optional && through->branches.size() == 1 &&
++                    through->branches.front().rest == COMMON_PEG_INVALID_PARSER_ID) {
++                const auto & field = parameters.at(ctx.tool).at("properties").at(ctx.argument);
++                static const std::set<std::string> text_keys = {"type", "title", "description", "minLength", "maxLength", "default"};
++                bool plain = field.value("type", "") == "string";
++                for (const auto & item : field.items()) { plain &= text_keys.count(item.key()) != 0; }
++                auto stop = literal(through->branches.front().delimiter);
++                if (plain && !stop.empty() && marker_words(tag->child) == std::vector<std::string>{stop}) {
++                    auto name = external_rule({{"tool_input_mode", "native_text"}, {"tool_input_stop", stop}, {"json_schema", field}});
++                    return cache[key] = {output.get_rule(name), true};
++                }
++            }
 +            auto content = compile(through->content, ctx, depth + 1);
 +            if (!content.changed) { return cache[key] = {node, false}; }
 +            if (content.node == COMMON_PEG_INVALID_PARSER_ID) { return cache[key] = content; }
@@ -981,15 +1136,17 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +
 +void common_chat_apply_tool_grammars(common_chat_params & data, const common_chat_templates_inputs & inputs) {
 +    if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) { return; }
-+    if (std::none_of(inputs.tools.begin(), inputs.tools.end(), [](const common_chat_tool & tool) { return !tool.input_grammar.empty(); })) { return; }
-+    common_chat_tool_grammar compiler(data.parser, inputs);
-+    if (compiler.bodies.empty()) { return; }
++    if (std::none_of(inputs.tools.begin(), inputs.tools.end(), [](const common_chat_tool & tool) { return tool.uses_tool_grammar(); })) { return; }
 +#ifndef LLAMA_USE_LLGUIDANCE
-+    throw std::invalid_argument("input_grammar requires LLAMA_LLGUIDANCE=ON");
++    throw std::invalid_argument("tool constraints require LLAMA_LLGUIDANCE=ON");
 +#endif
 +    if (!inputs.use_jinja || !inputs.grammar.empty() || !inputs.json_schema.empty() || inputs.force_pure_content ||
 +        inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
-+        throw std::invalid_argument("input_grammar requires native Jinja without custom grammar, response schema or continuation");
++        throw std::invalid_argument("tool constraints require native Jinja without custom grammar, response schema or continuation");
++    }
++    common_chat_tool_grammar compiler(data.parser, inputs);
++    for (const auto & tool : inputs.tools) {
++        if (!tool.parameter_constraints.is_null()) { compiler.constrain(tool); }
 +    }
 +    auto root = compiler.compile(data.parser.root());
 +    if (root.node == COMMON_PEG_INVALID_PARSER_ID || compiler.bound.size() != compiler.bodies.size() ||
@@ -1057,7 +1214,7 @@ index 0000000000000000000000000000000000000000..1845df5a9de5f56f68e60d4b6a06d5a5
 +    data.grammar_allows_parallel = inputs.parallel_tool_calls;
 +}
 diff --git a/common/chat.cpp b/common/chat.cpp
-index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127013d88f3 100644
+index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016300406e6 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -681,6 +681,9 @@ json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & t
@@ -1101,7 +1258,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
                  });
              }
          }
-@@ -1815,8 +1837,20 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
+@@ -1815,8 +1837,25 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
  common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                 const struct common_chat_templates_inputs & inputs) {
      GGML_ASSERT(tmpls != nullptr);
@@ -1109,8 +1266,13 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
 -                              common_chat_templates_apply_legacy(tmpls, inputs);
 +    std::optional<common_chat_templates_inputs> selected;
 +    if (!inputs.tool_choice.allowed.empty() && std::any_of(inputs.tools.begin(), inputs.tools.end(),
-+            [](const common_chat_tool & tool) { return !tool.input_grammar.empty(); })) {
++            [](const common_chat_tool & tool) { return tool.uses_tool_grammar(); })) {
 +        selected = inputs;
++        // Specialized handlers can enumerate all tools. Limit their parser without changing the prompt.
++        if (std::none_of(inputs.tools.begin(), inputs.tools.end(),
++                [](const common_chat_tool & tool) { return !tool.input_grammar.empty(); })) {
++            selected->chat_template_kwargs.try_emplace("tools", common_chat_tools_to_json_oaicompat(inputs.tools).dump());
++        }
 +        auto & tools = selected->tools;
 +        tools.erase(std::remove_if(tools.begin(), tools.end(), [&](const common_chat_tool & tool) {
 +            return !inputs.tool_choice.allows(tool.name);
@@ -1124,7 +1286,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
  }
  
  std::string common_chat_prompt::str() const {
-@@ -1951,6 +1985,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
+@@ -1951,6 +1990,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
      common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
      auto result = parser.parse(ctx);
  
@@ -1147,7 +1309,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
      if (result.fail()) {
          // During partial parsing, return partial results if any AST nodes were captured
          // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
-@@ -1991,6 +2041,11 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
+@@ -1991,6 +2046,11 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
          mapper = std::make_unique<common_chat_peg_mapper>(msg);
      }
      mapper->from_ast(ctx.ast, result);
@@ -1159,7 +1321,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
  
      if (ctx.is_debug()) {
          fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
-@@ -2021,6 +2076,9 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
+@@ -2021,6 +2081,9 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
      thinking_ends          = std::move(applied.thinking_end_tags);
  
      parser_params.format            = applied.format;
@@ -1170,18 +1332,21 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..9450a4f77daf4128ff74b03235bef127
      parser_params.parser            = std::move(applied.parser);
  
 diff --git a/common/chat.h b/common/chat.h
-index fae6b62ef41856563b62cc6fa378ae76c39df967..4db368e7807fe37ab5adfa104159455f88cc3f6d 100644
+index fae6b62ef41856563b62cc6fa378ae76c39df967..7c45ebbda6b51991cd82da922c66eb112cc7faed 100644
 --- a/common/chat.h
 +++ b/common/chat.h
-@@ -230,6 +230,7 @@ struct common_chat_tool {
+@@ -230,6 +230,10 @@ struct common_chat_tool {
  
      // withheld from the system prompt, a tool_reference reveals it later in the conversation
      bool defer_loading = false;
 +    std::string input_grammar = {}; // LLGuidance Lark for the decoded input string
++    common_json parameter_constraints; // Sampling only. Never serialized into the template.
++
++    bool uses_tool_grammar() const { return !input_grammar.empty() || !parameter_constraints.is_null(); }
  };
  
  enum common_chat_tool_choice_mode {
-@@ -329,6 +330,9 @@ struct common_chat_params {
+@@ -329,6 +333,9 @@ struct common_chat_params {
      common_chat_prompt                  prompt;
      std::string                         grammar;
      bool                                grammar_lazy         = false;
@@ -1191,7 +1356,7 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..4db368e7807fe37ab5adfa104159455f
      std::string                         generation_prompt;
      bool                                supports_thinking    = false;
      std::string                         thinking_start_tag;  // e.g., "<think>"
-@@ -370,11 +374,17 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
+@@ -370,11 +377,17 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
  struct common_chat_parser_params {
      common_chat_format format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
      common_chat_input  generation_prompt;
@@ -1209,6 +1374,15 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..4db368e7807fe37ab5adfa104159455f
          generation_prompt = common_chat_input(chat_params.generation_prompt);
      }
  };
+@@ -490,6 +503,8 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json
+
+ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const common_json & tools);
+
++void common_chat_set_tool_parameter_constraints(std::vector<common_chat_tool> & tools, const common_json & constraints);
++
+ common_chat_continuation common_chat_continuation_parse(const common_json & value);
+
+ // DEPRECATED: only used in tests
 diff --git a/common/llguidance.cpp b/common/llguidance.cpp
 index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca937838ed4 100644
 --- a/common/llguidance.cpp
@@ -1853,7 +2027,7 @@ index 1983c42ae4814eaa839d7f0f07973fed49729264..f46abd031f6bf0a24259f0e2376bb5e2
  std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & cpts);
  std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..f2824052562bc3042381634020b52ffa338b14df 100644
+index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101af9c84938 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -449,3 +449,9 @@ if (TARGET gguf-model-data)
@@ -1863,15 +2037,15 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..f2824052562bc3042381634020b52ffa
 +
 +if (LLAMA_LLGUIDANCE)
 +    llama_build_and_test(test-tool-input-grammar.cpp LABEL behavior WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-+    target_include_directories(test-tool-input-grammar PRIVATE ${CMAKE_BINARY_DIR}/llguidance/source/target/release)
++    target_include_directories(test-tool-input-grammar PRIVATE ${CMAKE_BINARY_DIR}/llguidance/source/parser)
 +    target_link_libraries(test-tool-input-grammar PRIVATE llguidance)
 +endif()
 diff --git a/tests/test-tool-input-grammar.cpp b/tests/test-tool-input-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f4ac6f222
+index 0000000000000000000000000000000000000000..e73d279acebac3ff264d8dfe85e378972520c5ec
 --- /dev/null
 +++ b/tests/test-tool-input-grammar.cpp
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,481 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
@@ -1920,7 +2094,10 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +                }
 +            }
 +        }
-+        assert(llg_matcher_compute_mask(m.get()) == 0);
++        if (llg_matcher_compute_mask(m.get()) != 0) {
++            throw std::runtime_error("mask failed at byte " + std::to_string(pos) + " in " + json(text).dump() +
++                ": " + llg_matcher_get_error(m.get()));
++        }
 +        const auto * mask = llg_matcher_get_mask(m.get());
 +        if (!(mask[token / 32] & (1u << (token % 32)))) {
 +            if (diagnostic) { std::cerr << "Rejected at byte " << pos << ": " << json(text.substr(pos, length)).dump() << "\n"; }
@@ -1957,7 +2134,9 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +    return {{"type", "function"}, {"function", function}};
 +}
 +
-+static common_chat_params apply(const std::string & file, const json & tools, bool required, bool parallel, bool none = false, const std::string & profile = "qwen-json", bool thinking = false) {
++static common_chat_params apply(const std::string & file, const json & tools, bool required, bool parallel, bool none = false,
++                                const std::string & profile = "qwen-json", bool thinking = false,
++                                const json & constraints = {}, const std::string & named = "") {
 +    std::ifstream stream("models/templates/" + file);
 +    assert(stream.good());
 +    std::stringstream text;
@@ -1969,11 +2148,13 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +    msg.content = "Use the appropriate tool.";
 +    inputs.messages = {msg};
 +    inputs.tools = common_chat_tools_parse_oaicompat(tools);
++    if (!constraints.is_null()) { common_chat_set_tool_parameter_constraints(inputs.tools, constraints); }
 +    inputs.enable_thinking = thinking;
 +    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
 +    inputs.tool_choice = none ? COMMON_CHAT_TOOL_CHOICE_NONE :
 +        (required ? COMMON_CHAT_TOOL_CHOICE_REQUIRED : COMMON_CHAT_TOOL_CHOICE_AUTO);
 +    inputs.parallel_tool_calls = parallel;
++    if (!named.empty()) { inputs.tool_choice.allowed = {named}; }
 +    (void) profile; // Profiles identify test cases only; the engine uses the native template.
 +    return common_chat_templates_apply(tmpl.get(), inputs);
 +}
@@ -2008,6 +2189,137 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +    assert(failed);
 +}
 +
++static void test_parameter_constraints() {
++    const std::string file = "Qwen-Qwen2.5-7B-Instruct.jinja";
++    const std::string xml = "Qwen3-Coder.jinja";
++    auto get = tool("get_variant_metadata");
++    get["function"]["parameters"] = json::parse(R"({
++        "type":"object","additionalProperties":false,"required":["variant_id"],
++        "properties":{"variant_id":{"type":"string","minLength":2,"maxLength":4096}}
++    })");
++    const auto tools = json::array({get});
++    auto hidden = json::parse(R"({"get_variant_metadata":{"variant_id":{"enum":["zzx7Q03-green","x"]}}})");
++    const auto call = [](const std::string & name, const std::string & args) {
++        return "<tool_call>\n{\"name\":\"" + name + "\",\"arguments\":" + args + "}\n</tool_call>";
++    };
++    const auto good = call("get_variant_metadata", R"({"variant_id":"zzx7Q03-green"})");
++    const auto bad = call("get_variant_metadata", R"({"variant_id":"Alpha999"})");
++    for (bool required : {false, true}) {
++        const auto base = apply(file, tools, required, true);
++        const auto p = apply(file, tools, required, true, false, "", false, hidden);
++        assert(!base.strict_tool_grammar && p.strict_tool_grammar);
++        assert(base.prompt.str() == p.prompt.str() && p.prompt.str().find("zzx7Q03-green") == std::string::npos);
++        check(p, "Hello", !required);
++        check(p, good, true);
++        check(p, good + good, true);
++        check(p, bad, false);
++        check(p, call("get_variant_metadata", R"({"variant_id":"x"})"), false);
++    }
++    const auto tagged = apply(xml, tools, true, false, false, "", false, hidden);
++    const auto tag = [](const std::string & id) {
++        return "<tool_call>\n<function=get_variant_metadata>\n<parameter=variant_id>\n" + id +
++               "\n</parameter>\n</function>\n</tool_call>";
++    };
++    check(tagged, tag("zzx7Q03-green"), true);
++    check(tagged, tag("Alpha999"), false);
++    auto search = tool("search");
++    search["function"]["parameters"]["properties"]["path"] = json::parse(R"({"type":"string","minLength":1,"maxLength":4096})");
++    const auto combined = apply(xml, json::array({get, search}), true, false, false, "", false, hidden);
++    const auto free_text = [](const std::string & path) {
++        return "<tool_call>\n<function=search>\n<parameter=path>\n" + path +
++               "\n</parameter>\n</function>\n</tool_call>";
++    };
++    check(combined, tag("zzx7Q03-green"), true);
++    check(combined, free_text("other\ntext"), true);
++    check(combined, free_text("a\n</parameter>\nb"), false);
++    check(combined, free_text("a\n</parameter>"), false);
++    check(combined, free_text(""), false);
++    auto unsafe = json::parse(R"({"get_variant_metadata":{"variant_id":{"const":"x\n</parameter>\ny"}}})");
++    expect_error([&] { apply(xml, tools, true, false, false, "", false, unsafe); });
++    auto mixed = json::array({get, tool("calc", "start: \"ABC\"")});
++    const auto p = apply(file, mixed, true, false, false, "", false, hidden);
++    check(p, call("calc", R"({"input":"ABC"})"), true);
++    check(p, call("calc", R"({"input":"ABD"})"), false);
++    check(p, good, true);
++    check(p, bad, false);
++    auto & rule = hidden["get_variant_metadata"]["variant_id"];
++    rule = json::parse(R"({"const":"qgb919-J8"})");
++    const auto switched = apply(file, tools, true, false, false, "", false, hidden);
++    check(switched, good, false);
++    check(switched, call("get_variant_metadata", R"({"variant_id":"qgb919-J8"})"), true);
++    auto composed = json::parse(R"({"get_variant_metadata":{"variant_id":{
++        "allOf":[{"maxLength":4},{"oneOf":[{"const":"abcd"},{"const":"abcde"}]}]
++    }}})");
++    auto choices = apply(xml, tools, true, false, false, "", false, composed);
++    check(choices, tag("abcd"), true);
++    check(choices, tag("abcde"), false);
++    auto pattern = json::parse(R"({"get_variant_metadata":{"variant_id":{"pattern":"x7","maxLength":16}}})");
++    const auto substring = apply(file, tools, true, false, false, "", false, pattern);
++    check(substring, good, true);
++    check(substring, bad, false);
++    assert(!apply(file, tools, false, false, true, "", false, hidden).strict_tool_grammar);
++
++    auto plan = tool("plan");
++    plan["function"]["parameters"] = json::parse(R"({
++        "type":"object","additionalProperties":false,"required":["id","count","scale","flags"],
++        "properties":{"id":{"type":"string"},"count":{"type":"integer","maximum":8},
++            "scale":{"type":"number"},"flags":{"type":"array","items":{"type":"boolean"}},
++            "cache":{"type":"boolean"},"address":{"type":"string"}}
++    })");
++    const auto limits = json::parse(R"({
++        "plan":{"id":{"pattern":"^v[0-9]+$","minLength":3,"maxLength":4},
++            "count":{"enum":[2,4,5,8,10],"exclusiveMinimum":2,"multipleOf":2},
++            "scale":{"enum":[0.25,0.5,0.75],"minimum":0.25,"exclusiveMaximum":0.75},
++            "flags":{"items":{"const":true},"minItems":1,"maxItems":2},
++            "cache":{"enum":[false]},"address":{"format":"ipv4"}}
++    })");
++    const auto both = json::array({get, plan});
++    auto oversized = json::parse(R"({"plan":{"flags":{"maxItems":1025}}})");
++    expect_error([&] { apply(file, both, true, false, false, "", false, oversized); });
++    const auto constrained = apply(file, both, true, false, false, "", false, limits, "plan");
++    const auto baseline = apply(file, both, true, false, false, "", false, {}, "plan");
++    assert(constrained.prompt.str() == baseline.prompt.str());
++    check(constrained, good, false);
++    const auto args = json::parse(R"({"id":"v12","count":4,"scale":0.5,"flags":[true]})");
++    const auto text = call("plan", args.dump());
++    check(constrained, text, true);
++    assert(json::parse(parse(constrained, text).tool_calls.at(0).arguments) == args);
++    auto nested = tool("nested");
++    nested["function"]["parameters"] = json::parse(R"({
++        "type":"object","properties":{"config":{"type":"object","properties":{"size":{"type":"integer"}},
++        "required":["size"],"additionalProperties":false}},"required":["config"],"additionalProperties":false
++    })");
++    const auto sizes = json::parse(R"({"nested":{"config":{"properties":{"size":{"anyOf":[{"const":32},{"const":64}]}}}}})");
++    const auto nested_call = apply(file, json::array({nested}), true, false, false, "", false, sizes);
++    check(nested_call, call("nested", R"({"config":{"size":32}})"), true);
++    check(nested_call, call("nested", R"({"config":{"size":96}})"), false);
++    for (const auto & overrides : json::parse(R"([
++        {"id":"v1"},{"id":"v1234"},{"id":"abc"},{"count":2},{"count":5},{"count":10},
++        {"count":"4"},{"scale":0.3},{"scale":0.75},{"flags":[]},{"flags":[false]},
++        {"flags":[true,true,true]},{"cache":true},{"address":"invalid"}
++    ])")) {
++        auto invalid = args;
++        for (const auto & [key, value] : overrides.items()) { invalid[key] = value; }
++        check(constrained, call("plan", invalid.dump()), false);
++    }
++    for (const auto & invalid : json::parse(R"json([
++        {},{"typo":{"x":{"const":"a"}}},{"get_variant_metadata":{"typo":{"const":"a"}}},
++        {"get_variant_metadata":{"variant_id":{"enum":[]}}},
++        {"get_variant_metadata":{"variant_id":{"enum":[1]}}},
++        {"get_variant_metadata":{"variant_id":{"const":"x"}}},
++        {"get_variant_metadata":{"variant_id":{"pattern":"(?=abc)"}}},
++        {"get_variant_metadata":{"variant_id":{"format":"unknown"}}},
++        {"get_variant_metadata":{"variant_id":{"format":"not-a-format"}}},
++        {"get_variant_metadata":{"variant_id":{"anyOf":[{"badKey":1}]}}},
++        {"get_variant_metadata":{"variant_id":{"oneOf":[{"minLength":2},{"maxLength":5}]}}},
++        {"get_variant_metadata":{"variant_id":{"unknown":true}}},
++        {"get_variant_metadata":{"variant_id":{"minimum":2}}},
++        {"calc":{"input":{"const":"ABC"}}}
++    ])json")) {
++        expect_error([&] { apply(file, mixed, true, false, false, "", false, invalid); });
++    }
++}
++
 +static int test_main() {
 +    // A byte vocabulary exercises token masks without any model or tokenizer download.
 +    std::vector<uint32_t> lengths(257, 1);
@@ -2028,6 +2340,7 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +    char error[2048];
 +    tokenizer = llg_new_tokenizer(&ti, error, sizeof(error));
 +    if (!tokenizer) { throw std::runtime_error(error); }
++    test_parameter_constraints();
 +
 +    const std::string recursive = "start: expr\nexpr: NUMBER | \"(\" expr \"+\" expr \")\"\nNUMBER: /[0-9]+/\n%ignore /[ ]+/";
 +    const std::string patch = "start: \"*** Begin Patch\\n*** Delete File: \" PATH \"\\n*** End Patch\"\nPATH: /[^\\r\\n]+/";
@@ -2215,10 +2528,16 @@ index 0000000000000000000000000000000000000000..b64552a1f5c9c8b60902c47fe79e7d9f
 +    catch (const std::exception & e) { std::cerr << e.what() << "\n"; return 1; }
 +}
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..fa382fc66d248e0f5786fea8d61e597046575076 100644
+index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..534ff6b6ec4efea73e4c453227f47eb347d26ced 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -1595,6 +1595,9 @@ json oaicompat_chat_params_parse(
+@@ -1592,9 +1592,15 @@ json oaicompat_chat_params_parse(
+     common_chat_templates_inputs inputs;
+     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
++    if (body.contains("tool_parameter_constraints")) {
++        common_chat_set_tool_parameter_constraints(inputs.tools, body.at("tool_parameter_constraints"));
++    }
      inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
      inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
      inputs.grammar                = grammar;
@@ -2228,17 +2547,27 @@ index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..fa382fc66d248e0f5786fea8d61e5970
      inputs.use_jinja              = opt.use_jinja;
      inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
      inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
+@@ -1719,7 +1725,7 @@ json oaicompat_chat_params_parse(
+     }
+
+     // the session owns these, the server applies them with server_task::apply_chat_session()
+-    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
++    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens", "tool_parameter_constraints" }) {
+         llama_params.erase(key);
+     }
+     if (!out_session.grammar().empty()) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d6be6561b03df6099866945530db15653005f941..b8a9a0faaf4d24b3e2d7f9684b0a725ee6be1c2d 100644
+index d6be6561b03df6099866945530db15653005f941..13d4bf711116afd8b6d88ca3238828b2974b4c4a 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -5694,6 +5694,11 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -5694,6 +5694,12 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "ui_agent",                    params.ui_agent },
      };
  
 +#ifdef LLAMA_USE_LLGUIDANCE
 +    props["native_tool_input_grammar"] = {{"version", 3}, {"syntax", "lark"},
 +        {"native_parser", true}, {"encodings", json::array({"json_string", "raw"})}};
++    props["tool_parameter_constraints"] = {{"version", 1}, {"syntax", "json_schema"}, {"sampling_only", true}};
 +#endif
 +
      if (!params.server_connect_code.empty()) {

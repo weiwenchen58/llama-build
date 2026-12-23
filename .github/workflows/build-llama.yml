@@ -25,6 +25,7 @@ concurrency:
 
 env:
   LLAMA_REF: 1579b02545274244eb159d204218d8dfab37baf0
+  LLAMA_BUILD_NUMBER: '12977'
   LLGUIDANCE_REF: d795912fedc7d393de740177ea9ea761e7905774
   CUDA_VERSION: 13.0.2
   RUSTUP_TOOLCHAIN: 1.91.1-x86_64-pc-windows-msvc
@@ -66,6 +67,7 @@ jobs:
           cp -R builder/formats llama.cpp/tests/runtime-tool-formats
           cp builder/formats/*.jinja llama.cpp/models/templates/
           cmake -S llama.cpp -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_BUILD_NUMBER="$LLAMA_BUILD_NUMBER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
             -DLLAMA_LLGUIDANCE=ON -DLLGUIDANCE_PATCH="$PWD/builder/patches/llguidance-tool-input-grammar.patch" \
@@ -206,6 +208,7 @@ jobs:
 
           $configure = @(
             '-S', 'llama.cpp', '-B', 'build', '-G', 'Ninja Multi-Config',
+            "-DLLAMA_BUILD_NUMBER=$env:LLAMA_BUILD_NUMBER",
             '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
             "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe",
             "-DCUDAToolkit_ROOT=$env:CUDA_PATH", '-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared',
@@ -317,7 +320,8 @@ jobs:
             gpu_inference = 'not tested; this runner has no NVIDIA GPU'
             llguidance_inference = 'not tested; no model is downloaded'
             strict_grammar_failure = $(if ($env:NATIVE_TOOL_GRAMMAR -eq 'true') { 'sampler errors fail the request; real-model validation pending' } else { 'not guaranteed; unmodified upstream behavior' })
-            native_tool_grammar_version = 3
+            native_tool_grammar_version = $(if ($env:NATIVE_TOOL_GRAMMAR -eq 'true') { 3 })
+            tool_parameter_constraints_version = $(if ($env:NATIVE_TOOL_GRAMMAR -eq 'true') { 1 })
             native_format_source = 'upstream parser, format metadata and mapper; no request format descriptor'
             native_tests = $(if ($env:NATIVE_TOOL_GRAMMAR -eq 'true') { 'passed in prerequisite CPU job; no model loaded' } else { 'not run' })
           }

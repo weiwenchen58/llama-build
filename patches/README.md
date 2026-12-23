@@ -2,8 +2,8 @@
 
 The extension reuses llama.cpp's native Jinja rendering, selected handler,
 PEG parser, format metadata and output mapper. The request carries ordinary
-JSON Schema tools and per-tool `function.input_grammar`; it does not carry a
-second description of the model format. `native_tool_format` is rejected.
+JSON Schema tools and optional sampling constraints. The engine rejects
+`native_tool_format` because the parser owns each model's format.
 
 Pinned sources:
 
@@ -17,7 +17,81 @@ Windows first links the shared CPU `llama-common` target before compiling CUDA,
 so missing DLL exports fail early. Referenced grammar/Unicode helpers are exported;
 the LLGuidance target carries its Windows system-library dependencies.
 
-## Request
+## Tool parameter constraints
+
+Check `GET /props` for `tool_parameter_constraints.version == 1` before relying
+on this extension. An older server may ignore unknown request fields. Use the
+same body for `POST /apply-template` and `POST /v1/chat/completions`.
+
+```json
+{
+  "messages": [{"role": "user", "content": "Prepare a preview."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "preview",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "variant_id": {"type": "string", "minLength": 1},
+          "width": {"type": "integer"},
+          "scale": {"type": "number"},
+          "cache_only": {"type": "boolean"}
+        },
+        "required": ["variant_id", "width", "scale"],
+        "additionalProperties": false
+      }
+    }
+  }],
+  "tool_choice": "required",
+  "tool_parameter_constraints": {
+    "preview": {
+      "variant_id": {"enum": ["v001", "v002"]},
+      "width": {"enum": [512, 768, 1024]},
+      "scale": {"minimum": 0.25, "maximum": 1.5, "multipleOf": 0.25},
+      "cache_only": {"const": true}
+    }
+  }
+}
+```
+
+The map is keyed by function name, then parameter name. Omit the field to
+disable it. Each request starts with the declared schema. The grammar compiler
+intersects a private copy with the supplied constraints after template rendering.
+Tools, descriptions and message history remain visible as supplied. Keep hidden
+candidates out of those fields. A valid ID can still identify the wrong model.
+Validate the completed call against current application state before executing it.
+
+| Declared type | Sampling constraints |
+| --- | --- |
+| Scalar | `enum` (nonempty), `const`, `allOf`, `anyOf`, `oneOf` when LLGuidance proves disjointness |
+| String | `pattern`, `minLength`, `maxLength`, `format` |
+| Integer and number | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, positive `multipleOf` |
+| Homogeneous array | `items`, `minItems`, `maxItems` (explicit dynamic bounds up to 1024 after intersection) |
+| Object | `properties` on existing fields, recursively |
+
+Use explicit single types and JSON values of the declared type. Send integer
+choices as JSON integers. The pinned compiler represents numbers as doubles.
+Dynamic numeric values are limited to an absolute value of 9007199254740991.
+Use strings for larger identifiers or values requiring exact decimal spelling.
+Optional arguments remain optional. The map cannot introduce a new parameter,
+change its type, or change which fields are required.
+
+The [pinned LLGuidance schema compiler](https://github.com/guidance-ai/llguidance/blob/d795912fedc7d393de740177ea9ea761e7905774/docs/json_schema.md)
+supports more numeric constraints than the [b12977 GBNF converter](https://github.com/ggml-org/llama.cpp/blob/b12977/grammars/README.md).
+Patterns use search semantics. Anchor a whole ID with `^v[0-9]{3}$`. Lookaround
+is unsupported. Formats include date-time, date, time, duration, email, hostname,
+ipv4, ipv6 and uuid. Format matching checks syntax. Unsupported keywords,
+conflicting constraints and missing native bindings fail the request.
+
+Use `auto`, `required`, a named function or an allowed subset. `none` disables
+tool sampling. Other tools may use Lark. The same tool cannot use both features.
+The prompt remains unchanged when switching candidate sets. Native tagged
+free-text arguments with only length limits stop at their first closing marker,
+including overlaps. Explicit enumerations and Lark bodies still require a
+lossless encoding. Native codec and compiler limits depend on the template.
+
+## Lark input grammar
 
 A grammar tool has exactly one required string property `input` with
 `additionalProperties: false`. Its `function.input_grammar` is an object with

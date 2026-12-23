@@ -20,6 +20,12 @@
 - CMake 3.31.10；Ninja 1.13.0；Windows 2022 runner
 - CUDA 13 不覆盖早于 Turing 的显卡。
 
+浅克隆的提交计数可能只有 1。工作流按上游标签显式设置 `LLAMA_BUILD_NUMBER=12977`，
+更新版本时一并核对 `LLAMA_REF`、标签和 LLGuidance 提交。补丁构建的 `build-info.json`
+分别记录 `native_tool_grammar_version` 和 `tool_parameter_constraints_version`，
+未应用补丁时两个字段均为空。运行时按 [接口说明](../../patches/README.md#tool-parameter-constraints)
+检查实际服务的 `/props`。
+
 补丁模式先执行五组 CPU 无模型测试，再检查 Windows 编译、依赖和 --version 启动；build-info 与校验文件记录源码及补丁身份。实际状态以 Actions 为准；真实模型、GPU 和 AIOS 验收须在目标电脑执行。补丁模式的 grammar 编译/mask 错误明确失败，不移除约束重试；未修改模式保留上游原始错误处理行为。
 
 [构建配置](build-llama.yml)
