@@ -74,6 +74,8 @@ Use explicit single types and JSON values of the declared type. Send integer
 choices as JSON integers. The pinned compiler represents numbers as doubles.
 Dynamic numeric values are limited to an absolute value of 9007199254740991.
 Use strings for larger identifiers or values requiring exact decimal spelling.
+Signed values are tested for divisibility by magnitude. Decimal bounds admit
+shorter fractions such as `0.3` in `[0.25, 0.35]` with `multipleOf: 0.1`.
 Optional arguments remain optional. The map cannot introduce a new parameter,
 change its type, or change which fields are required.
 
@@ -102,6 +104,10 @@ an accepted final speculative draft. Invalid tokens and matcher errors still
 fail the request. The native regression uses the bundled Qwen vocabulary.
 
 ## Lark input grammar
+
+Native requests containing a Lark tool body use a finite budget of 2,000,000
+Earley items per mask step. Open text in patch lines can span many token paths.
+Plain JSON parameter constraints retain the upstream budget.
 
 A grammar tool has exactly one required string property `input` with
 `additionalProperties: false`. Its `function.input_grammar` is an object with

@@ -1387,16 +1387,16 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..7c45ebbda6b51991cd82da922c66eb11
      }
  };
 @@ -490,6 +503,8 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json
-
+ 
  std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const common_json & tools);
-
+ 
 +void common_chat_set_tool_parameter_constraints(std::vector<common_chat_tool> & tools, const common_json & constraints);
 +
  common_chat_continuation common_chat_continuation_parse(const common_json & value);
-
+ 
  // DEPRECATED: only used in tests
 diff --git a/common/llguidance.cpp b/common/llguidance.cpp
-index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b78dd3df5e 100644
+index 500bb09147b5e36328d3826a3a861e7896e52ee7..61a5d92e1dfd57ee89e0ba40fbb232927354f92d 100644
 --- a/common/llguidance.cpp
 +++ b/common/llguidance.cpp
 @@ -1,5 +1,10 @@
@@ -1410,10 +1410,26 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
  
  #ifdef LLAMA_USE_LLGUIDANCE
  
-@@ -36,10 +41,24 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
+@@ -15,9 +20,14 @@ struct llama_sampler_llg {
+ };
+ 
+ static LlgMatcher * llama_sampler_llg_new(LlgTokenizer * tokenizer, const char * grammar_kind,
+-                                          const char * grammar_data) {
++                                          const char * grammar_data, bool has_lark_body) {
+     LlgConstraintInit cinit;
+     llg_constraint_init_set_defaults(&cinit, tokenizer);
++    // Tool-body terminals expand to byte transitions. A single token mask on
++    // a large vocabulary can span many legal paths through an open text line.
++    if (has_lark_body) {
++        cinit.limits.step_max_items = 2000000;
++    }
+     const char * log_level = getenv("LLGUIDANCE_LOG_LEVEL");
+     if (log_level && *log_level) {
+         cinit.log_stderr_level = atoi(log_level);
+@@ -36,10 +46,24 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
      return "llguidance";
  }
-
+ 
 +static llama_token llama_sampler_llg_eos(const llama_vocab * vocab) {
 +    const auto eot = llama_vocab_eot(vocab);
 +    return eot == LLAMA_TOKEN_NULL ? llama_vocab_eos(vocab) : eot;
@@ -1436,7 +1452,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
      }
  }
  
-@@ -51,13 +70,13 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
+@@ -51,13 +75,13 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
              if (llg_matcher_compute_mask(ctx->grammar) == 0) {
                  mask = llg_matcher_get_mask(ctx->grammar);
              } else {
@@ -1454,7 +1470,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
          for (size_t i = 0; i < cur_p->size; ++i) {
              auto token = cur_p->data[i].id;
              if ((mask[token / 32] & (1 << (token % 32))) == 0) {
-@@ -136,19 +155,20 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
+@@ -136,19 +160,20 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
      return r;
  }
  
@@ -1478,10 +1494,10 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
 -        tok_eos = llama_vocab_eos(vocab);
 -    }
 +    const auto tok_eos = llama_sampler_llg_eos(vocab);
-
+ 
      size_t vocab_size = llama_vocab_n_tokens(vocab);
-
-@@ -176,8 +196,13 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
+ 
+@@ -176,8 +201,13 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
                  GGML_ABORT("llama_detokenize failed\n");
              }
              if (size != 0) {
@@ -1497,7 +1513,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
              }
          }
  
-@@ -214,16 +239,34 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
+@@ -214,23 +244,53 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
      }
      vocab_cache     = vocab;
      tokenizer_cache = tokenizer;
@@ -1509,9 +1525,16 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
  llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * grammar_kind,
                                         const char * grammar_data) {
 +    std::set<std::string> native_tokens;
++    bool has_lark_body = false;
 +    if (grammar_kind && std::string(grammar_kind) == "llguidance") {
 +        auto data = common_json::parse(grammar_data);
 +        if (data.contains("native_tokens")) {
++            for (const auto & grammar : data.at("grammars")) {
++                if (grammar.contains("tool_input_mode") && grammar.contains("lark_grammar")) {
++                    has_lark_body = true;
++                    break;
++                }
++            }
 +            for (const auto & marker : data.at("native_tokens").get<std::vector<std::string>>()) {
 +                for (auto token : common_tokenize(vocab, marker, false, true)) {
 +                    if (common_token_to_piece(vocab, token, false).empty() && !llama_vocab_is_eog(vocab, token)) {
@@ -1533,9 +1556,10 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b7
          *ctx           = {
              /* .vocab        = */ vocab,
              /* .grammar_kind = */ grammar_kind,
-@@ -231,6 +274,11 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
+             /* .grammar_data = */ grammar_data,
              /* .tokenizer    = */ tokenizer,
-             /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data),
+-            /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data),
++            /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data, has_lark_body),
          };
 +        if (!ctx->grammar) {
 +            llg_free_tokenizer(tokenizer);
@@ -2077,10 +2101,10 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101a
 +endif()
 diff --git a/tests/test-tool-input-grammar.cpp b/tests/test-tool-input-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2f53e67d5bcac8b180b10424f4ffa18775cf166
+index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46084ed634
 --- /dev/null
 +++ b/tests/test-tool-input-grammar.cpp
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,553 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
@@ -2335,6 +2359,31 @@ index 0000000000000000000000000000000000000000..d2f53e67d5bcac8b180b10424f4ffa18
 +    const auto text = call("plan", args.dump());
 +    check(constrained, text, true);
 +    assert(json::parse(parse(constrained, text).tool_calls.at(0).arguments) == args);
++    auto decimal_limits = limits;
++    decimal_limits["plan"]["count"] = json::parse(R"({"minimum":-5,"maximum":-3,"multipleOf":2})");
++    const auto negative = apply(file, both, true, false, false, "", false, decimal_limits, "plan");
++    auto signed_args = args;
++    signed_args["count"] = -4;
++    check(negative, call("plan", signed_args.dump()), true);
++    signed_args["count"] = -3;
++    check(negative, call("plan", signed_args.dump()), false);
++    decimal_limits = limits;
++    for (const auto & range : json::parse(R"([
++        {"minimum":0.25,"maximum":0.35,"multipleOf":0.1},
++        {"minimum":0.3,"maximum":0.3,"multipleOf":0.1},
++        {"minimum":-0.35,"maximum":-0.25,"multipleOf":0.1}
++    ])")) {
++        decimal_limits["plan"]["scale"] = range;
++        const auto decimal = apply(file, both, true, false, false, "", false, decimal_limits, "plan");
++        auto sample = args;
++        const int sign = range.at("maximum").get<double>() < 0 ? -1 : 1;
++        sample["scale"] = sign * 0.3;
++        check(decimal, call("plan", sample.dump()), true);
++        sample["scale"] = sign * 0.31;
++        check(decimal, call("plan", sample.dump()), false);
++    }
++    decimal_limits["plan"]["scale"] = json::parse(R"({"exclusiveMinimum":0.3,"exclusiveMaximum":0.4,"multipleOf":0.1})");
++    expect_error([&] { apply(file, both, true, false, false, "", false, decimal_limits, "plan"); });
 +    auto nested = tool("nested");
 +    nested["function"]["parameters"] = json::parse(R"({
 +        "type":"object","properties":{"config":{"type":"object","properties":{"size":{"type":"integer"}},
@@ -2631,7 +2680,7 @@ index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..534ff6b6ec4efea73e4c453227f47eb3
      inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
 @@ -1719,7 +1725,7 @@ json oaicompat_chat_params_parse(
      }
-
+ 
      // the session owns these, the server applies them with server_task::apply_chat_session()
 -    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
 +    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens", "tool_parameter_constraints" }) {

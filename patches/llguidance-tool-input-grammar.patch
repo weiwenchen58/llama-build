@@ -22,7 +22,7 @@ index 734ca86..f2d1fcc 100644
 +++ b/parser/src/earley/from_guidance.rs
 @@ -19,18 +19,18 @@ struct CompileCtx {
  }
-
+ 
  impl CompileCtx {
 -    fn run_one(&mut self, input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
 +    fn run_one(&mut self, mut input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
@@ -172,10 +172,30 @@ index 9632d2e..6fe4e31 100644
          Grammar {
              name,
 diff --git a/parser/src/json/compiler.rs b/parser/src/json/compiler.rs
-index f505e15..ddd7547 100644
+index f505e15..38ca577 100644
 --- a/parser/src/json/compiler.rs
 +++ b/parser/src/json/compiler.rs
-@@ -60,6 +60,69 @@ struct Compiler {
+@@ -15,6 +15,19 @@ use super::RetrieveWrapper;
+ 
+ use crate::{GrammarBuilder, NodeRef};
+ 
++fn numeric_range(rx: String, num: &NumberSchema) -> RegexAst {
++    let range = RegexAst::Regex(rx);
++    let Some(d) = &num.multiple_of else {
++        return range;
++    };
++    // The range controls the sign. derivre tests divisibility on the magnitude.
++    let multiple = RegexAst::Concat(vec![
++        RegexAst::Regex("-?".to_string()),
++        RegexAst::MultipleOf(d.coef, d.exp),
++    ]);
++    RegexAst::And(vec![range, multiple])
++}
++
+ // TODO: grammar size limit
+ // TODO: array maxItems etc limits
+ // TODO: schemastore/src/schemas/json/BizTalkServerApplicationSchema.json - this breaks 1M fuel on lexer, why?!
+@@ -60,6 +73,69 @@ struct Compiler {
      string_cache: Option<NodeRef>,
  }
  
@@ -245,6 +265,112 @@ index f505e15..ddd7547 100644
  macro_rules! cache {
      ($field:expr, $gen:expr) => {{
          if $field.is_none() {
+@@ -291,11 +367,7 @@ impl Compiler {
+         let rx = rx_int_range(minimum, maximum).with_context(|| {
+             format!("Failed to generate regex for integer range: min={minimum:?}, max={maximum:?}")
+         })?;
+-        let mut ast = RegexAst::Regex(rx);
+-        if let Some(d) = num.multiple_of.as_ref() {
+-            ast = RegexAst::And(vec![ast, RegexAst::MultipleOf(d.coef, d.exp)]);
+-        }
+-        Ok(ast)
++        Ok(numeric_range(rx, num))
+     }
+ 
+     fn json_number(&mut self, num: &NumberSchema) -> Result<RegexAst> {
+@@ -312,11 +384,7 @@ impl Compiler {
+                     "Failed to generate regex for float range: min={minimum:?}, max={maximum:?}"
+                 )
+             })?;
+-        let mut ast = RegexAst::Regex(rx);
+-        if let Some(d) = num.multiple_of.as_ref() {
+-            ast = RegexAst::And(vec![ast, RegexAst::MultipleOf(d.coef, d.exp)]);
+-        }
+-        Ok(ast)
++        Ok(numeric_range(rx, num))
+     }
+ 
+     fn ast_lexeme(&mut self, ast: RegexAst) -> Result<NodeRef> {
+diff --git a/parser/src/json/numeric.rs b/parser/src/json/numeric.rs
+index 216a02d..a966249 100644
+--- a/parser/src/json/numeric.rs
++++ b/parser/src/json/numeric.rs
+@@ -272,6 +272,10 @@ fn lexi_0_to_x(x: &str, incl: bool) -> Result<String> {
+                 .ok_or_else(|| anyhow!("String x is unexpectedly empty"))?,
+             lexi_0_to_x(x_rest, incl)?
+         )];
++        // Ending the fraction here pads its remaining digits with zeros.
++        if !x_rest.trim_end_matches('0').is_empty() {
++            parts.push(x[..1].to_string());
++        }
+         if x0 > 0 {
+             parts.push(format!("[0-{}][0-9]*", x0 - 1));
+         }
+@@ -330,6 +334,10 @@ fn lexi_range(ld: &str, rd: &str, ld_incl: bool, rd_incl: bool) -> Result<String
+                 parts.push(format!("[{}-{}][0-9]*", l0 + 1, r0 - 1));
+             }
+             let rd_rest = rd[1..].trim_end_matches('0');
++            if !rd_rest.is_empty() {
++                // e.g. 0.3 is in [0.25, 0.35] even without a second digit.
++                parts.push(rd[..1].to_string());
++            }
+             if !rd_rest.is_empty() || rd_incl {
+                 parts.push(format!(
+                     "{}{}",
+@@ -550,32 +558,28 @@ pub fn check_number_bounds(num: &NumberSchema) -> Result<(), String> {
+         // If interval is not unbounded in at least one direction, check if the range contains a multiple of multipleOf
+         if let (Some(min), Some(max)) = (minimum, maximum) {
+             let step = d.to_f64();
+-            // Adjust the range depending on whether it's exclusive or not
+-            let min = {
+-                let first_num_ge_min = (min / step).ceil() * step;
+-                let adjusted_min = if exclusive_minimum && first_num_ge_min == min {
+-                    first_num_ge_min + step
+-                } else {
+-                    first_num_ge_min
+-                };
+-                if num.integer {
+-                    adjusted_min.ceil()
+-                } else {
+-                    adjusted_min
+-                }
++            // Form multiples from the decimal coefficient before division.
++            // floor(0.3 / 0.1) loses an entire step, and 3 * 0.1 overshoots.
++            let scale = 10f64.powi(d.exp as i32);
++            let multiple = |k: f64| (k * d.coef as f64) / scale;
++            let lo = (min / step).round();
++            let hi = (max / step).round();
++            let first = multiple(lo);
++            let last = multiple(hi);
++            let min = if first < min || (exclusive_minimum && first == min) {
++                multiple(lo + 1.0)
++            } else {
++                first
+             };
+-            let max = {
+-                let first_num_le_max = (max / step).floor() * step;
+-                let adjusted_max = if exclusive_maximum && first_num_le_max == max {
+-                    first_num_le_max - step
+-                } else {
+-                    first_num_le_max
+-                };
+-                if num.integer {
+-                    adjusted_max.floor()
+-                } else {
+-                    adjusted_max
+-                }
++            let max = if last > max || (exclusive_maximum && last == max) {
++                multiple(hi - 1.0)
++            } else {
++                last
++            };
++            let (min, max) = if num.integer {
++                (min.ceil(), max.floor())
++            } else {
++                (min, max)
+             };
+             if min > max {
+                 return Err(format!(
 diff --git a/parser/src/lark/compiler.rs b/parser/src/lark/compiler.rs
 index 1d71d34..edbc4ac 100644
 --- a/parser/src/lark/compiler.rs
