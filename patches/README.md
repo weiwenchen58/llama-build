@@ -90,6 +90,10 @@ The prompt remains unchanged when switching candidate sets. Native tagged
 free-text arguments with only length limits stop at their first closing marker,
 including overlaps. Explicit enumerations and Lark bodies still require a
 lossless encoding. Native codec and compiler limits depend on the template.
+For unrelated tagged tools, parameters with local definitions keep the
+native document binding. A nullable text argument with a native grammar
+override retains that override. Neither exception applies to a tool with
+dynamic constraints or a Lark body.
 
 ## Lark input grammar
 

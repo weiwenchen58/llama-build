@@ -139,10 +139,10 @@ index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..3dd05a8bb174232cb4777c13222c44f5
      static constexpr const char * TOOL_ARG_CLOSE = "tool-arg-close";
 diff --git a/common/chat-tool-grammar.cpp b/common/chat-tool-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be21731dda061
+index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f90626707311f7b2550
 --- /dev/null
 +++ b/common/chat-tool-grammar.cpp
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1082 @@
 +#include "chat-peg-parser.h"
 +#include "chat-auto-parser.h"
 +#include "parsers/parsers.h"
@@ -347,7 +347,7 @@ index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be217
 +    size_t visits = 0;
 +    bool allow_plain;
 +    bool parallel;
-+    bool parameter_constraints = false;
++    std::set<std::string> constrained_tools;
 +#ifdef LLAMA_USE_LLGUIDANCE
 +    LlgTokenizer * byte_tokenizer = nullptr;
 +#endif
@@ -478,7 +478,7 @@ index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be217
 +#endif
 +
 +    void constrain(const common_chat_tool & tool) {
-+        parameter_constraints = true;
++        constrained_tools.insert(tool.name);
 +        auto & schema = parameters.at(tool.name);
 +        const auto path = "tool_parameter_constraints." + tool.name;
 +        constrain_parameter(schema, json{{"properties", tool.parameter_constraints}}, path);
@@ -950,6 +950,12 @@ index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be217
 +            (semantic != source.semantics_.end() && semantic->second == common_chat_peg_builder::TOOL_ARGS);
 +        if (args_container && !ctx.tool.empty() && !names(node, common_chat_peg_builder::TOOL_ARG_NAME).empty()) {
 +            const auto & schema = parameters.at(ctx.tool);
++            // References in unrelated tagged tools need their original document.
++            if (schema.contains("$defs") && !constrained_tools.empty() &&
++                    !constrained_tools.count(ctx.tool) && !bodies.count(ctx.tool)) {
++                validated_tools.insert(ctx.tool);
++                return cache[key] = {node, false};
++            }
 +            require_object(schema);
 +            std::set<id> seen;
 +            if (!concatenated_arguments(node, seen)) { throw std::invalid_argument("input_grammar: native argument separators need a codec binding"); }
@@ -1048,11 +1054,17 @@ index 0000000000000000000000000000000000000000..1fa2f731f4b0ba283e232966cf1be217
 +                return cache[key] = {output.get_rule(name), true};
 +            }
 +        }
++        // A tagged union with a text alternative can have an explicit native
++        // grammar instead of a JSON schema binding. Retain just that argument.
++        if (std::holds_alternative<common_peg_gbnf_parser>(value) && !ctx.argument.empty() &&
++                !constrained_tools.empty() && !constrained_tools.count(ctx.tool) && !bodies.count(ctx.tool)) {
++            return cache[key] = {node, false};
++        }
 +        if (auto through = std::get_if<common_peg_until_parser>(&value); through && through->include) {
 +            // Keep ordinary text up to its first native closing marker. Explicit
 +            // candidate languages and Lark still require a lossless encoding.
 +            auto tag = std::get_if<common_peg_tag_parser>(&source.get(through->content));
-+            if (parameter_constraints && !ctx.argument.empty() && !bodies.count(ctx.tool) &&
++            if (!constrained_tools.empty() && !ctx.argument.empty() && !bodies.count(ctx.tool) &&
 +                    tag && tag->tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE && ctx.forbidden_prefixes.empty() &&
 +                    !through->optional && through->branches.size() == 1 &&
 +                    through->branches.front().rest == COMMON_PEG_INVALID_PARSER_ID) {
@@ -2042,10 +2054,10 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101a
 +endif()
 diff --git a/tests/test-tool-input-grammar.cpp b/tests/test-tool-input-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e73d279acebac3ff264d8dfe85e378972520c5ec
+index 0000000000000000000000000000000000000000..ab966493cc4d7352c144dfc765e6eefd2192a7f8
 --- /dev/null
 +++ b/tests/test-tool-input-grammar.cpp
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,496 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
@@ -2234,6 +2246,21 @@ index 0000000000000000000000000000000000000000..e73d279acebac3ff264d8dfe85e37897
 +    check(combined, free_text("a\n</parameter>\nb"), false);
 +    check(combined, free_text("a\n</parameter>"), false);
 +    check(combined, free_text(""), false);
++    auto nullable = search;
++    nullable["function"]["parameters"]["properties"]["seed"] = json::parse(
++        R"({"anyOf":[{"type":"integer","minimum":0,"maximum":18446744073709551615},{"type":"null"}]})");
++    nullable["function"]["parameters"]["properties"]["path"] = json::parse(R"({"anyOf":[{"type":"string"},{"type":"null"}]})");
++    auto referenced = tool("reference");
++    referenced["function"]["parameters"] = json::parse(R"({
++        "type":"object","properties":{"path":{"$ref":"#/$defs/text"}},"required":["path"],
++        "$defs":{"text":{"type":"string"}},"additionalProperties":false
++    })");
++    const auto siblings = apply(xml, json::array({get, nullable, referenced}), true, false, false, "", false, hidden);
++    check(siblings, tag("zzx7Q03-green"), true);
++    check(siblings, tag("Alpha999"), false);
++    check(siblings, free_text("other text"), true);
++    check(siblings, free_text("null"), true);
++    check(siblings, "<tool_call>\n<function=reference>\n<parameter=path>\nabc\n</parameter>\n</function>\n</tool_call>", true);
 +    auto unsafe = json::parse(R"({"get_variant_metadata":{"variant_id":{"const":"x\n</parameter>\ny"}}})");
 +    expect_error([&] { apply(xml, tools, true, false, false, "", false, unsafe); });
 +    auto mixed = json::array({get, tool("calc", "start: \"ABC\"")});
