@@ -95,6 +95,12 @@ native document binding. A nullable text argument with a native grammar
 override retains that override. Neither exception applies to a tool with
 dynamic constraints or a Lark body.
 
+The LLGuidance matcher can stop at the last permitted token or after EOS.
+Once it has stopped in an accepting state, its mask permits only EOS. The
+sampler treats that EOS as a no-op, including the extra EOS sampled after
+an accepted final speculative draft. Invalid tokens and matcher errors still
+fail the request. The native regression uses the bundled Qwen vocabulary.
+
 ## Lark input grammar
 
 A grammar tool has exactly one required string property `input` with

@@ -1396,7 +1396,7 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..7c45ebbda6b51991cd82da922c66eb11
 
  // DEPRECATED: only used in tests
 diff --git a/common/llguidance.cpp b/common/llguidance.cpp
-index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca937838ed4 100644
+index 500bb09147b5e36328d3826a3a861e7896e52ee7..2611c41f3ee27572aa78cf133504d8b78dd3df5e 100644
 --- a/common/llguidance.cpp
 +++ b/common/llguidance.cpp
 @@ -1,5 +1,10 @@
@@ -1410,18 +1410,33 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca9
  
  #ifdef LLAMA_USE_LLGUIDANCE
  
-@@ -39,7 +44,9 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
+@@ -36,10 +41,24 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
+     return "llguidance";
+ }
+
++static llama_token llama_sampler_llg_eos(const llama_vocab * vocab) {
++    const auto eot = llama_vocab_eot(vocab);
++    return eot == LLAMA_TOKEN_NULL ? llama_vocab_eos(vocab) : eot;
++}
++
  static void llama_sampler_llg_accept_impl(llama_sampler * smpl, llama_token token) {
      auto * ctx = (llama_sampler_llg *) smpl->ctx;
      if (ctx->grammar) {
 -        llg_matcher_consume_token(ctx->grammar, token);
++        // compute_mask_or_eos permits only EOS after a successful stop. A fixed
++        // grammar can stop before EOS, and speculative verification can sample
++        // a bonus EOS after a matched draft EOS. Neither advances the parser.
++        if (llg_matcher_is_stopped(ctx->grammar) && token == llama_sampler_llg_eos(ctx->vocab) &&
++                !llg_matcher_get_error(ctx->grammar) && llg_matcher_is_accepting(ctx->grammar)) {
++            return;
++        }
 +        if (llg_matcher_consume_token(ctx->grammar, token) < 0) {
 +            throw std::runtime_error(std::string("llguidance consume: ") + llg_matcher_get_error(ctx->grammar));
 +        }
      }
  }
  
-@@ -51,13 +58,13 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
+@@ -51,13 +70,13 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
              if (llg_matcher_compute_mask(ctx->grammar) == 0) {
                  mask = llg_matcher_get_mask(ctx->grammar);
              } else {
@@ -1439,7 +1454,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca9
          for (size_t i = 0; i < cur_p->size; ++i) {
              auto token = cur_p->data[i].id;
              if ((mask[token / 32] & (1 << (token % 32))) == 0) {
-@@ -136,12 +143,16 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
+@@ -136,19 +155,20 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
      return r;
  }
  
@@ -1458,7 +1473,15 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca9
          return llg_clone_tokenizer(tokenizer_cache);
      }
  
-@@ -176,8 +187,13 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
+-    auto tok_eos = llama_vocab_eot(vocab);
+-    if (tok_eos == LLAMA_TOKEN_NULL) {
+-        tok_eos = llama_vocab_eos(vocab);
+-    }
++    const auto tok_eos = llama_sampler_llg_eos(vocab);
+
+     size_t vocab_size = llama_vocab_n_tokens(vocab);
+
+@@ -176,8 +196,13 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
                  GGML_ABORT("llama_detokenize failed\n");
              }
              if (size != 0) {
@@ -1474,7 +1497,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca9
              }
          }
  
-@@ -214,16 +230,34 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
+@@ -214,16 +239,34 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
      }
      vocab_cache     = vocab;
      tokenizer_cache = tokenizer;
@@ -1510,7 +1533,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..a618acf94e75dba5c61be1bc0fff8ca9
          *ctx           = {
              /* .vocab        = */ vocab,
              /* .grammar_kind = */ grammar_kind,
-@@ -231,6 +265,11 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
+@@ -231,6 +274,11 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
              /* .tokenizer    = */ tokenizer,
              /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data),
          };
@@ -2054,16 +2077,17 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101a
 +endif()
 diff --git a/tests/test-tool-input-grammar.cpp b/tests/test-tool-input-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab966493cc4d7352c144dfc765e6eefd2192a7f8
+index 0000000000000000000000000000000000000000..d2f53e67d5bcac8b180b10424f4ffa18775cf166
 --- /dev/null
 +++ b/tests/test-tool-input-grammar.cpp
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,528 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
 +#include "chat.h"
 +#include "chat-peg-parser.h"
 +#include "llguidance.h"
++#include "sampling.h"
 +
 +#include <cassert>
 +#include <algorithm>
@@ -2347,7 +2371,38 @@ index 0000000000000000000000000000000000000000..ab966493cc4d7352c144dfc765e6eefd
 +    }
 +}
 +
++static void test_speculative_end_token(const char * grammar) {
++    auto params = llama_model_default_params();
++    params.vocab_only = true;
++    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
++        llama_model_load_from_file("models/ggml-vocab-qwen35.gguf", params), llama_model_free);
++    assert(model);
++    const auto * vocab = llama_model_get_vocab(model.get());
++    const auto end = llama_vocab_eot(vocab);
++    assert(end != LLAMA_TOKEN_NULL);
++    const auto x = common_tokenize(vocab, "x", false, false).at(0);
++    using sampler_ptr = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
++    sampler_ptr s(llama_sampler_init_llg(vocab, "lark", grammar), llama_sampler_free);
++    llama_sampler_accept(s.get(), x);
++    llama_sampler_accept(s.get(), end);
++    // When the final draft token matches EOG, b12977 samples one bonus token.
++    sampler_ptr copy(llama_sampler_clone(s.get()), llama_sampler_free);
++    for (auto * sampler : {s.get(), copy.get()}) {
++        llama_token_data data[] = {{x, 0, 0}, {end, 0, 0}};
++        llama_token_data_array candidates{data, 2, -1, false};
++        llama_sampler_apply(sampler, &candidates);
++        assert(data[0].logit < 0 && data[1].logit == 0);
++        llama_sampler_accept(sampler, end);
++        bool rejected = false;
++        // Exercise the throwing C++ hook directly (MSVC assumes C APIs do not throw).
++        try { sampler->iface->accept(sampler, x); } catch (const std::runtime_error &) { rejected = true; }
++        assert(rejected);
++    }
++}
++
 +static int test_main() {
++    test_speculative_end_token("start: \"x\"");
++    test_speculative_end_token("start: /x+/");
 +    // A byte vocabulary exercises token masks without any model or tokenizer download.
 +    std::vector<uint32_t> lengths(257, 1);
 +    std::vector<uint8_t> bytes;
@@ -2546,7 +2601,7 @@ index 0000000000000000000000000000000000000000..ab966493cc4d7352c144dfc765e6eefd
 +    bad["function"]["parameters"]["required"] = json::array();
 +    expect_error([&] { common_chat_tools_parse_oaicompat(json::array({bad})); });
 +    llg_free_tokenizer(tokenizer);
-+    std::cout << "Native parser tool grammar tests passed (no model loaded).\n";
++    std::cout << "Native parser tool grammar tests passed (no model weights loaded).\n";
 +    return 0;
 +}
 +
