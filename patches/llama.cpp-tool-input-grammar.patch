@@ -1,5 +1,5 @@
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..2b4bde83e00522fc1b156324d88fc16061c1b109 100644
+index c454f6b..2b4bde8 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -65,6 +65,7 @@ add_library(${TARGET}
@@ -50,7 +50,7 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..2b4bde83e00522fc1b156324d88fc160
  endif()
  
 diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
-index d3e0a7f1102cbd806075a57f6d5f4f9bb977d2c8..149ba6be131bd7d4e9702602c06cc2a4f2f47089 100644
+index d3e0a7f..6871a2f 100644
 --- a/common/chat-auto-parser-generator.cpp
 +++ b/common/chat-auto-parser-generator.cpp
 @@ -144,7 +144,52 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
@@ -107,7 +107,26 @@ index d3e0a7f1102cbd806075a57f6d5f4f9bb977d2c8..149ba6be131bd7d4e9702602c06cc2a4
      });
  }
  
-@@ -424,6 +469,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
+@@ -222,11 +267,17 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+
+     auto tools_parser = p.eps();
+     if (format.section_start.empty() && !format.per_call_start.empty()) {
++        // In auto mode the whole section may be absent. An optional call
++        // *inside* the loop would make a whitespace-only iteration possible,
++        // creating a nullable cycle at the first completed call.
++        const bool optional_section = inputs.use_native_tool_grammar &&
++            inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+         auto single_tool_parser = p.standard_json_tools(
+             format.per_call_start, format.per_call_end, inputs.tools, inputs.parallel_tool_calls,
+-            inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
++            optional_section || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
+             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order, format.openai_wrapper_trigger, inputs.tool_choice);
+         tools_parser = p.trigger_rule("tool-calls", p.one_or_more(single_tool_parser + p.space()));
++        if (optional_section) { tools_parser = p.optional(tools_parser); }
+     } else {
+         tools_parser = p.standard_json_tools(
+             format.section_start, format.section_end, inputs.tools, inputs.parallel_tool_calls,
+@@ -424,6 +475,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
              args_seq = args_seq + p.repeat(p.space() + any_opt, 0, -1);
          }
  
@@ -115,8 +134,20 @@ index d3e0a7f1102cbd806075a57f6d5f4f9bb977d2c8..149ba6be131bd7d4e9702602c06cc2a4
          if (!arguments.start.empty()) {
              args_seq = p.literal(arguments.start) + args_seq;
          }
+diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
+index 696b9e5..b94a592 100644
+--- a/common/chat-auto-parser.h
++++ b/common/chat-auto-parser.h
+@@ -72,6 +72,7 @@ struct generation_params {
+     bool                                  add_inference = false;
+     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
+     common_peg_tokens                     specials;
++    bool                                  use_native_tool_grammar = false;
+
+     bool has_continuation() const {
+         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
 diff --git a/common/chat-peg-parser.h b/common/chat-peg-parser.h
-index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..3dd05a8bb174232cb4777c13222c44f505b48729 100644
+index 62ae5b8..3dd05a8 100644
 --- a/common/chat-peg-parser.h
 +++ b/common/chat-peg-parser.h
 @@ -64,6 +64,9 @@ class common_chat_peg_minimax_m3_mapper : public common_chat_peg_mapper {
@@ -139,10 +170,10 @@ index 62ae5b8fe20e61d8c47f03842f3fc860d0d96506..3dd05a8bb174232cb4777c13222c44f5
      static constexpr const char * TOOL_ARG_CLOSE = "tool-arg-close";
 diff --git a/common/chat-tool-grammar.cpp b/common/chat-tool-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f90626707311f7b2550
+index 0000000..0bdbb12
 --- /dev/null
 +++ b/common/chat-tool-grammar.cpp
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1333 @@
 +#include "chat-peg-parser.h"
 +#include "chat-auto-parser.h"
 +#include "parsers/parsers.h"
@@ -283,6 +314,7 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +static std::string emit_lark(const llama_grammar_parser & parsed, const std::string & prefix,
 +                             const std::map<uint32_t, std::string> & bodies = {}) {
 +    std::string result;
++    const auto space = parsed.symbol_ids.find("space");
 +    for (size_t i = 0; i < parsed.rules.size(); ++i) {
 +        result += prefix + std::to_string(i) + ": ";
 +        auto body = bodies.find(i);
@@ -290,9 +322,28 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +            result += body->second + "\n";
 +            continue;
 +        }
++        if (space != parsed.symbol_ids.end() && i == space->second) {
++            // Same language as b12977 SPACE_RULE. Keep its optional padding
++            // inside one lexeme, not twenty nullable parser continuations.
++            result += R"(/(?: |\n{1,2}[ \t]{0,20})/?)" "\n";
++            continue;
++        }
 +        const auto & rule = parsed.rules[i];
++        const auto single = [&](size_t j) {
++            return j < rule.size() && rule[j].type == LLAMA_GRETYPE_CHAR &&
++                (j + 1 == rule.size() || (rule[j + 1].type != LLAMA_GRETYPE_CHAR_RNG_UPPER &&
++                                          rule[j + 1].type != LLAMA_GRETYPE_CHAR_ALT));
++        };
 +        for (size_t j = 0; j < rule.size(); ++j) {
 +            const auto & elem = rule[j];
++            // Preserve complete openers when they compete with a free-text
++            // alternative. Never combine a range or a character class.
++            if (single(j)) {
++                result += "/" + codepoint(elem.value);
++                while (single(j + 1)) { result += codepoint(rule[++j].value); }
++                result += "/ ";
++                continue;
++            }
 +            switch (elem.type) {
 +                case LLAMA_GRETYPE_END: break;
 +                case LLAMA_GRETYPE_ALT: result += " | "; break;
@@ -331,6 +382,7 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +        std::string tool;
 +        std::string argument;
 +        std::vector<std::string> forbidden_prefixes;
++        std::string json_close;
 +    };
 +    struct result { id node; bool changed; };
 +    struct prefix_arc { size_t from; std::string target; std::string pattern; };
@@ -342,12 +394,15 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +    std::map<std::string, json> external;
 +    std::set<std::string> bound;
 +    std::set<std::string> validated_tools;
-+    std::vector<std::string> encoding_errors;
-+    std::map<std::tuple<id, std::string, std::string, std::vector<std::string>>, result> cache;
++    using argument_key = std::pair<std::string, std::string>;
++    std::map<argument_key, std::map<std::string, std::string>> encoding_errors;
++    std::set<argument_key> encoded_text;
++    using cache_key = std::tuple<id, std::string, std::string, std::vector<std::string>, std::string>;
++    std::map<cache_key, result> cache;
 +    size_t visits = 0;
 +    bool allow_plain;
 +    bool parallel;
-+    std::set<std::string> constrained_tools;
++    std::map<argument_key, json> constrained_arguments;
 +#ifdef LLAMA_USE_LLGUIDANCE
 +    LlgTokenizer * byte_tokenizer = nullptr;
 +#endif
@@ -477,8 +532,95 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +    }
 +#endif
 +
++    static bool references_schema(const json & field) {
++        if (field.is_object() && field.contains("$ref")) { return true; }
++        if (field.is_object() || field.is_array()) {
++            for (const auto & child : field) { if (references_schema(child)) { return true; } }
++        }
++        return false;
++    }
++
++    // A tagged parameter is compiled as its own JSON document. References in
++    // that document are still relative to the tool's parameter schema.
++    static json with_definitions(json field, const json & root) {
++        if (root.contains("$defs") && field.is_object() && references_schema(field)) {
++            if (field.contains("$defs")) {
++                throw std::invalid_argument("input_grammar: ambiguous nested $defs in tagged parameter");
++            }
++            field["$defs"] = root.at("$defs");
++        }
++        return field;
++    }
++
++    static bool plain_text(const json & field) {
++        static const std::set<std::string> keys = {"type", "title", "description", "minLength", "maxLength", "default"};
++        if (!field.is_object() || !field.contains("type") || field.at("type") != "string") { return false; }
++        for (const auto & item : field.items()) { if (!keys.count(item.key())) { return false; } }
++        return true;
++    }
++
++    id native_text(const json & field, const std::string & stop, const context & ctx) {
++        json definition = {{"tool_input_mode", "native_text"}, {"tool_input_stop", stop}, {"json_schema", field}};
++        if (!ctx.forbidden_prefixes.empty()) { definition["tool_input_forbidden_prefixes"] = ctx.forbidden_prefixes; }
++        auto node = output.get_rule(external_rule(std::move(definition)));
++        encoded_text.emplace(ctx.tool, ctx.argument);
++        return node;
++    }
++
++    // An annotation alongside a local reference does not change its value
++    // language. Never drop assertion keywords beside a reference.
++    static json resolve_parameter(json field, const json & root, const context & ctx) {
++        std::set<std::string> visited;
++        while (field.contains("$ref")) {
++            for (const auto & item : field.items()) {
++                const auto & key = item.key();
++                if (key != "$ref" && key != "description" && key != "title" && key != "default" &&
++                        key != "examples" && key != "deprecated") { return field; }
++            }
++            const auto ref = field.at("$ref").get<std::string>();
++            if (ref.compare(0, 8, "#/$defs/") != 0 || ref.find('/', 8) != std::string::npos) { return field; }
++            if (!root.contains("$defs") || !root.at("$defs").is_object() ||
++                    !root.at("$defs").contains(ref.substr(8)) || !visited.insert(ref).second) {
++                throw std::invalid_argument("input_grammar: " + ctx.tool + "." + ctx.argument +
++                                            ": unresolved or cyclic reference " + ref);
++            }
++            field = root.at("$defs").at(ref.substr(8));
++        }
++        return field;
++    }
++
++    // The mapper gives a bare JSON value precedence over text for mixed
++    // parameters. Project the two alternatives independently, keeping the
++    // containing document available to each JSON branch.
++    json parameter_schema(const context & ctx, bool text) const {
++        const auto & root = parameters.at(ctx.tool);
++        auto field = resolve_parameter(root.at("properties").at(ctx.argument), root, ctx);
++        if (field.contains("anyOf") && !field.contains("type")) {
++            json options = json::array();
++            bool simple = true;
++            for (const auto & branch : field.at("anyOf")) {
++                const auto resolved = resolve_parameter(branch, root, ctx);
++                if (!resolved.contains("type") || !resolved.at("type").is_string()) { simple = false; break; }
++                if ((resolved.at("type") == "string") == text) { options.push_back(text ? resolved : branch); }
++            }
++            if (simple && !options.empty()) {
++                field["anyOf"] = options;
++                json outer = field;
++                for (const char * key : {"title", "description", "default", "anyOf"}) { outer.erase(key); }
++                if (outer.empty() && options.size() == 1) { field = options.front(); }
++            }
++        } else if (field.contains("type") && field.at("type").is_array()) {
++            json types = json::array();
++            for (const auto & t : field.at("type")) { if ((t == "string") == text) { types.push_back(t); } }
++            if (!types.empty()) { field["type"] = types.size() == 1 ? types.front() : types; }
++        }
++        return with_definitions(std::move(field), root);
++    }
++
 +    void constrain(const common_chat_tool & tool) {
-+        constrained_tools.insert(tool.name);
++        for (const auto & field : tool.parameter_constraints.items()) {
++            constrained_arguments.emplace(argument_key{tool.name, field.key()}, field.value());
++        }
 +        auto & schema = parameters.at(tool.name);
 +        const auto path = "tool_parameter_constraints." + tool.name;
 +        constrain_parameter(schema, json{{"properties", tool.parameter_constraints}}, path);
@@ -486,7 +628,7 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +        auto init = byte_init();
 +        for (const auto & field : tool.parameter_constraints.items()) {
 +            // Check optional fields separately. An impossible field could otherwise be omitted.
-+            const auto & parameter = schema.at("properties").at(field.key());
++            const auto parameter = with_definitions(schema.at("properties").at(field.key()), schema);
 +            char error[2048] = {};
 +            if (llg_validate_grammar(&init, "json", parameter.dump().c_str(), error, sizeof(error)) != 0) {
 +                throw std::invalid_argument(path + "." + field.key() + ": " + error);
@@ -503,7 +645,7 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +            llg_new_matcher(&init, "llguidance", json_grammar.c_str()), llg_free_matcher);
 +        if (!matcher) { throw std::runtime_error("input_grammar: compiler allocation failed"); }
 +        if (const auto * error = llg_matcher_get_error(matcher.get())) {
-+            encoding_errors.push_back(ctx.tool + ": " + error);
++            encoding_errors[{ctx.tool, ctx.argument}][definition.at("tool_input_stop").get<std::string>()] = error;
 +            return false;
 +        }
 +        for (const auto & prefix : ctx.forbidden_prefixes) {
@@ -515,8 +657,13 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                if (!(mask[byte / 32] & (1u << (byte % 32)))) { possible = false; break; }
 +                if (llg_matcher_consume_token(check.get(), byte) != 0) { throw std::invalid_argument(llg_matcher_get_error(check.get())); }
 +            }
-+            if (possible) { encoding_errors.push_back(ctx.tool + ": body can start with a reserved native prefix"); return false; }
++            if (possible) {
++                encoding_errors[{ctx.tool, ctx.argument}][definition.at("tool_input_stop").get<std::string>()] =
++                    "body can start with a reserved native prefix";
++                return false;
++            }
 +        }
++        encoded_text.emplace(ctx.tool, ctx.argument);
 +        return true;
 +#else
 +        (void) definition; (void) ctx;
@@ -530,10 +677,13 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +    }
 +
 +    void require_object(const json & schema) const {
-+        static const std::set<std::string> supported = {"type", "properties", "required", "additionalProperties", "title", "description"};
++        static const std::set<std::string> supported = {"type", "properties", "required", "additionalProperties", "title", "description", "$defs"};
 +        if (!schema.is_object() || schema.value("type", "") != "object" ||
 +            !schema.contains("properties") || !schema.at("properties").is_object()) {
 +            throw std::invalid_argument("input_grammar: native object needs explicit properties");
++        }
++        if (schema.contains("$defs") && !schema.at("$defs").is_object()) {
++            throw std::invalid_argument("input_grammar: $defs must be an object");
 +        }
 +        for (const auto & item : schema.items()) {
 +            if (!supported.count(item.key())) { throw std::invalid_argument("input_grammar: unsupported native object constraint " + item.key()); }
@@ -566,13 +716,85 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +        return true;
 +    }
 +
-+    id native_value(const json & schema, context ctx, size_t depth = 0) {
-+        if (depth > 64) { throw std::invalid_argument("input_grammar: native schema exceeds depth budget"); }
++    // Shared tails would otherwise be expanded inline at each optional property.
++    id native_rule(id child) {
++        const auto name = "native-value-" + std::to_string(output.size());
++        auto node = output.add_parser(common_peg_rule_parser{name, child, false});
++        output.add_rule(name, node);
++        return node;
++    }
++
++    id native_value(const json & schema, context ctx, size_t depth = 0, const json * rules = nullptr) {
++        if (++visits > 50000 || depth > 64) { throw std::invalid_argument("input_grammar: native schema exceeds expansion budget"); }
++        if (!schema.is_object()) { throw std::invalid_argument("input_grammar: expected a native value schema"); }
++        if (schema.empty()) {
++            // An unconstrained JSON value (e.g. a state map's $defs/JsonValue)
++            // can itself contain arrays and dictionaries. Tie the knot once.
++            const std::string name = "native-any-value";
++            if (output.has_rule(name)) { return output.add_parser(common_peg_ref_parser{name}); }
++            auto root = output.add_parser(common_peg_rule_parser{name, COMMON_PEG_INVALID_PARSER_ID, false});
++            output.add_rule(name, root);
++            static const auto any = json::parse(R"({"anyOf":[
++                {"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
++                {"type":"array","items":{}},{"type":"object","properties":{},"additionalProperties":{}}
++            ]})");
++            auto value = native_value(any, ctx, depth + 1);
++            if (value == COMMON_PEG_INVALID_PARSER_ID) { return value; }
++            std::get<common_peg_rule_parser>(output.get(root)).child = value;
++            return root;
++        }
++        const auto check_wrapper = [&](const std::string & key) {
++            for (const auto & item : schema.items()) {
++                if (item.key() != key && item.key() != "title" && item.key() != "description" && item.key() != "default") {
++                    throw std::invalid_argument("input_grammar: unsupported sibling of native " + key + ": " + item.key());
++                }
++            }
++        };
++        if (schema.contains("$ref")) {
++            check_wrapper("$ref");
++            const auto ref = schema.at("$ref").get<std::string>();
++            const auto & doc = parameters.at(ctx.tool);
++            if (ref.compare(0, 8, "#/$defs/") != 0 || !doc.contains("$defs") || !doc.at("$defs").contains(ref.substr(8))) {
++                throw std::invalid_argument("input_grammar: unresolved native reference " + ref);
++            }
++            return native_value(doc.at("$defs").at(ref.substr(8)), ctx, depth + 1, rules);
++        }
++        const bool types = schema.contains("type") && schema.at("type").is_array();
++        if (types || (!schema.contains("type") && schema.contains("anyOf"))) {
++            const auto key = types ? "type" : "anyOf";
++            check_wrapper(key);
++            const auto & options = schema.at(key);
++            if (!options.is_array() || options.empty()) { throw std::invalid_argument("input_grammar: invalid native union"); }
++            std::vector<id> alternatives;
++            auto scalars = json::array();
++            for (const auto & option : options) {
++                auto part = types ? json{{"type", option}} : option;
++                if (part.contains("type") && part.at("type").is_string()) {
++                    const auto & t = part.at("type");
++                    if (t == "number" || t == "integer" || t == "boolean" || t == "null") {
++                        scalars.push_back(std::move(part));
++                        continue;
++                    }
++                }
++                auto value = native_value(part, ctx, depth + 1, rules);
++                if (value == COMMON_PEG_INVALID_PARSER_ID) { return value; }
++                alternatives.push_back(value);
++            }
++            // Numeric alternatives share prefixes and must use the same JSON lexer.
++            if (!scalars.empty()) {
++                alternatives.push_back(output.get_rule(external_rule({{"json_schema", {{"anyOf", scalars}}}})));
++            }
++            return output.add_parser(common_peg_choice_parser{std::move(alternatives)});
++        }
 +        const auto type = schema.value("type", "");
 +        if (type == "string") {
 +            const auto & codec = source.value_codecs_.at("string");
 +            auto stop = literal(codec.close);
 +            if (stop.empty()) { throw std::invalid_argument("input_grammar: native string delimiter is not literal"); }
++            if (!bodies.count(ctx.tool) && !rules && plain_text(schema)) {
++                // native_text consumes the first complete closing delimiter itself.
++                return sequence({codec.open, native_text(schema, stop, ctx)});
++            }
 +            json definition;
 +            if (bodies.count(ctx.tool) && ctx.argument == "input") { definition["lark_grammar"] = bodies.at(ctx.tool); }
 +            else { definition["json_schema"] = schema; }
@@ -584,8 +806,27 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +            return sequence({codec.open, body, codec.close});
 +        }
 +        if (type == "object") {
-+            require_object(schema);
 +            const auto & codec = source.value_codecs_.at("object");
++            if (schema.contains("additionalProperties") && schema.at("additionalProperties").is_object()) {
++                // A typed dictionary has arbitrary keys and one value schema.
++                // Do not let extra keys shadow a fixed, constrained property.
++                auto shape = schema;
++                shape["additionalProperties"] = false;
++                if (!shape.contains("properties")) { shape["properties"] = json::object(); }
++                require_object(shape);
++                if (!shape.at("properties").empty()) {
++                    throw std::invalid_argument("input_grammar: mixed fixed and arbitrary native keys are unsupported");
++                }
++                const auto * value_rules = rules && rules->contains("additionalProperties") ?
++                    &rules->at("additionalProperties") : nullptr;
++                auto value = native_value(schema.at("additionalProperties"), ctx, depth + 1, value_rules);
++                if (value == COMMON_PEG_INVALID_PARSER_ID) { return value; }
++                auto member = native_rule(sequence({codec.key, codec.key_end, value}));
++                auto rest = output.add_parser(common_peg_repetition_parser{sequence({codec.separator, member}), 0, -1});
++                auto entries = output.add_parser(common_peg_repetition_parser{sequence({member, rest}), 0, 1});
++                return sequence({codec.open, entries, codec.close});
++            }
++            require_object(schema);
 +            std::set<std::string> required;
 +            for (const auto & name : schema.value("required", json::array())) { required.insert(name.get<std::string>()); }
 +            for (const auto & name : required) {
@@ -593,24 +834,40 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +            }
 +            std::vector<id> members;
 +            std::vector<bool> mandatory;
-+            for (const auto & property : schema.at("properties").items()) {
-+                common_peg_parse_context key_input(property.key());
++            // Match Gemma's dictsort and gemma4_schema_parser at every depth.
++            std::vector<std::string> keys;
++            for (const auto & property : schema.at("properties").items()) { keys.push_back(property.key()); }
++            std::stable_sort(keys.begin(), keys.end(), [](const std::string & a, const std::string & b) {
++                return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
++                    [](unsigned char x, unsigned char y) { return std::tolower(x) < std::tolower(y); });
++            });
++            for (const auto & key : keys) {
++                common_peg_parse_context key_input(key);
 +                key_input.rule_depth.assign(source.size(), 0);
 +                auto key_result = source.parse(codec.key, key_input, 0);
-+                if (!key_result.success() || key_result.end != property.key().size()) {
-+                    throw std::invalid_argument("input_grammar: native codec cannot represent property " + property.key());
++                if (!key_result.success() || key_result.end != key.size()) {
++                    throw std::invalid_argument("input_grammar: native codec cannot represent property " + key);
 +                }
-+                auto nested = ctx; nested.argument = property.key();
-+                auto value = native_value(property.value(), nested, depth + 1);
++                auto nested = ctx;
++                nested.argument = ctx.argument.empty() ? key : ctx.argument + "." + key;
++                const json * child_rules = nullptr;
++                if (depth == 0) {
++                    auto it = constrained_arguments.find({ctx.tool, key});
++                    if (it != constrained_arguments.end()) { child_rules = &it->second; }
++                } else if (rules && rules->contains("properties") && rules->at("properties").contains(key)) {
++                    child_rules = &rules->at("properties").at(key);
++                }
++                auto value = native_value(schema.at("properties").at(key), nested, depth + 1, child_rules);
 +                if (value == COMMON_PEG_INVALID_PARSER_ID) { return value; }
-+                members.push_back(sequence({output.add_parser(common_peg_literal_parser{property.key()}), codec.key_end, value}));
-+                mandatory.push_back(required.count(property.key()) != 0);
++                members.push_back(native_rule(sequence({output.add_parser(common_peg_literal_parser{key}), codec.key_end, value})));
++                mandatory.push_back(required.count(key) != 0);
 +            }
 +            auto after = output.add_parser(common_peg_epsilon_parser{}), first = after;
 +            for (size_t i = members.size(); i-- > 0;) {
-+                auto separated = sequence({codec.separator, members[i], after});
++                auto separated = sequence({codec.separator, members[i]});
++                if (!mandatory[i]) { separated = output.add_parser(common_peg_repetition_parser{separated, 0, 1}); }
 +                auto initial = sequence({members[i], after});
-+                after = mandatory[i] ? separated : output.add_parser(common_peg_choice_parser{{separated, after}});
++                if (i > 0) { after = native_rule(sequence({separated, after})); }
 +                first = mandatory[i] ? initial : output.add_parser(common_peg_choice_parser{{initial, first}});
 +            }
 +            return sequence({codec.open, first, codec.close});
@@ -621,7 +878,8 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                if (!supported.count(item.key())) { throw std::invalid_argument("input_grammar: unsupported native array constraint " + item.key()); }
 +            }
 +            const auto & codec = source.value_codecs_.at("array");
-+            auto item = native_value(schema.at("items"), ctx, depth + 1);
++            const auto * item_rules = rules && rules->contains("items") ? &rules->at("items") : nullptr;
++            auto item = native_value(schema.at("items"), ctx, depth + 1, item_rules);
 +            if (item == COMMON_PEG_INVALID_PARSER_ID) { return item; }
 +            const int min = schema.value("minItems", 0), max = schema.value("maxItems", -1);
 +            if (min < 0 || min > 1024 || (max != -1 && (max < min || max > 1024))) {
@@ -940,7 +1198,7 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                ctx.tool = *tools.begin();
 +            }
 +        }
-+        const auto key = std::make_tuple(node, ctx.tool, ctx.argument, ctx.forbidden_prefixes);
++        const cache_key key{node, ctx.tool, ctx.argument, ctx.forbidden_prefixes, ctx.json_close};
 +        if (auto found = cache.find(key); found != cache.end()) { return found->second; }
 +        cache[key] = {node, false};
 +        const auto & value = source.get(node);
@@ -950,12 +1208,6 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +            (semantic != source.semantics_.end() && semantic->second == common_chat_peg_builder::TOOL_ARGS);
 +        if (args_container && !ctx.tool.empty() && !names(node, common_chat_peg_builder::TOOL_ARG_NAME).empty()) {
 +            const auto & schema = parameters.at(ctx.tool);
-+            // References in unrelated tagged tools need their original document.
-+            if (schema.contains("$defs") && !constrained_tools.empty() &&
-+                    !constrained_tools.count(ctx.tool) && !bodies.count(ctx.tool)) {
-+                validated_tools.insert(ctx.tool);
-+                return cache[key] = {node, false};
-+            }
 +            require_object(schema);
 +            std::set<id> seen;
 +            if (!concatenated_arguments(node, seen)) { throw std::invalid_argument("input_grammar: native argument separators need a codec binding"); }
@@ -975,6 +1227,13 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                if (argument == arguments.end()) { throw std::invalid_argument("input_grammar: native parameter is missing"); }
 +                auto value = compile(argument->second, ctx, depth + 1);
 +                if (value.node == COMMON_PEG_INVALID_PARSER_ID) { return cache[key] = value; }
++                // A second text encoding can recover a failed encoding. A
++                // JSON alternative such as null cannot replace a string.
++                const argument_key field{ctx.tool, property.key()};
++                if (encoding_errors.count(field) && !encoded_text.count(field)) {
++                    return cache[key] = {COMMON_PEG_INVALID_PARSER_ID, true};
++                }
++                encoding_errors.erase(field);
 +                if (required.count(property.key())) { members.push_back(value.node); }
 +                else { optional_members.push_back(output.add_parser(common_peg_repetition_parser{value.node, 0, 1})); }
 +            }
@@ -987,6 +1246,19 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                auto args = names(node, common_chat_peg_builder::TOOL_ARG_NAME);
 +                if (args.size() != 1 || !parameters.at(ctx.tool).at("properties").contains(*args.begin())) { throw std::invalid_argument("input_grammar: cannot bind native argument"); }
 +                ctx.argument = *args.begin();
++                // A mixed argument has a bare JSON branch with its own
++                // closing tag. A wrapped string (e.g. CDATA) has a different
++                // closing tag and does not compete for JSON prefixes.
++                for (auto part : descendants(tag->child)) {
++                    auto seq = std::get_if<common_peg_sequence_parser>(&source.get(part));
++                    if (!seq) { continue; }
++                    for (size_t i = 1; i < seq->children.size(); ++i) {
++                        auto value_tag = std::get_if<common_peg_tag_parser>(&source.get(seq->children[i - 1]));
++                        if (value_tag && value_tag->tag == common_chat_peg_builder::TOOL_ARG_VALUE) {
++                            ctx.json_close = literal(seq->children[i]);
++                        }
++                    }
++                }
 +            }
 +            if (tag->tag == common_chat_peg_builder::TOOL_ARGS && names(node, common_chat_peg_builder::TOOL_ARG_NAME).empty()) {
 +                auto binding = source.semantics_.find(tag->child);
@@ -1038,44 +1310,46 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +                if (stops.size() != 1) { throw std::invalid_argument("input_grammar: native raw string needs one explicit delimiter"); }
 +                json definition = {{"tool_input_mode", "raw"}, {"tool_input_stop", *stops.begin()}};
 +                if (bodies.count(ctx.tool)) { definition["lark_grammar"] = bodies.at(ctx.tool); }
-+                else { definition["json_schema"] = parameters.at(ctx.tool).at("properties").at(ctx.argument); }
++                else { definition["json_schema"] = parameter_schema(ctx, true); }
 +                if (!raw_encoding_is_lossless(definition, ctx)) { return cache[key] = {COMMON_PEG_INVALID_PARSER_ID, true}; }
 +                auto name = external_rule(std::move(definition));
 +                if (bodies.count(ctx.tool)) { bound.insert(ctx.tool); }
 +                return cache[key] = {output.get_rule(name), true};
 +            }
 +            if (tag->tag == common_chat_peg_builder::TOOL_ARG_VALUE && !ctx.argument.empty()) {
-+                bool json_value = false;
-+                for (auto child : descendants(tag->child)) {
-+                    if (auto schema = std::get_if<common_peg_schema_parser>(&source.get(child)); schema && !schema->raw) { json_value = true; }
-+                }
-+                if (!json_value) { throw std::invalid_argument("input_grammar: native value codec has no JSON binding"); }
-+                auto name = external_rule({{"json_schema", parameters.at(ctx.tool).at("properties").at(ctx.argument)}});
++                auto name = external_rule({{"json_schema", parameter_schema(ctx, false)}});
 +                return cache[key] = {output.get_rule(name), true};
 +            }
 +        }
-+        // A tagged union with a text alternative can have an explicit native
-+        // grammar instead of a JSON schema binding. Retain just that argument.
-+        if (std::holds_alternative<common_peg_gbnf_parser>(value) && !ctx.argument.empty() &&
-+                !constrained_tools.empty() && !constrained_tools.count(ctx.tool) && !bodies.count(ctx.tool)) {
-+            return cache[key] = {node, false};
-+        }
 +        if (auto through = std::get_if<common_peg_until_parser>(&value); through && through->include) {
++            // The mapper tries bare JSON before text. Prevent a greedy text
++            // lexeme from swallowing a typed value and bypassing its schema.
++            if (!ctx.json_close.empty() && through->branches.size() == 1 &&
++                    literal(through->branches.front().delimiter) == ctx.json_close) {
++                const auto doc = common_chat_schema_from_json(parameter_schema(ctx, false));
++                const auto types = doc.root->value_types();
++                if (types.has(common_chat_schema::TYPE_OBJECT)) { ctx.forbidden_prefixes.emplace_back("{"); }
++                if (types.has(common_chat_schema::TYPE_ARRAY)) { ctx.forbidden_prefixes.emplace_back("["); }
++                if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
++                    for (char c : std::string("-0123456789")) { ctx.forbidden_prefixes.emplace_back(1, c); }
++                }
++                if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
++                    ctx.forbidden_prefixes.emplace_back("true");
++                    ctx.forbidden_prefixes.emplace_back("false");
++                }
++            }
 +            // Keep ordinary text up to its first native closing marker. Explicit
 +            // candidate languages and Lark still require a lossless encoding.
 +            auto tag = std::get_if<common_peg_tag_parser>(&source.get(through->content));
-+            if (!constrained_tools.empty() && !ctx.argument.empty() && !bodies.count(ctx.tool) &&
-+                    tag && tag->tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE && ctx.forbidden_prefixes.empty() &&
++            if (!ctx.argument.empty() && !bodies.count(ctx.tool) &&
++                    !constrained_arguments.count({ctx.tool, ctx.argument}) &&
++                    tag && tag->tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE &&
 +                    !through->optional && through->branches.size() == 1 &&
 +                    through->branches.front().rest == COMMON_PEG_INVALID_PARSER_ID) {
-+                const auto & field = parameters.at(ctx.tool).at("properties").at(ctx.argument);
-+                static const std::set<std::string> text_keys = {"type", "title", "description", "minLength", "maxLength", "default"};
-+                bool plain = field.value("type", "") == "string";
-+                for (const auto & item : field.items()) { plain &= text_keys.count(item.key()) != 0; }
++                const auto field = parameter_schema(ctx, true);
 +                auto stop = literal(through->branches.front().delimiter);
-+                if (plain && !stop.empty() && marker_words(tag->child) == std::vector<std::string>{stop}) {
-+                    auto name = external_rule({{"tool_input_mode", "native_text"}, {"tool_input_stop", stop}, {"json_schema", field}});
-+                    return cache[key] = {output.get_rule(name), true};
++                if (plain_text(field) && !stop.empty() && marker_words(tag->child) == std::vector<std::string>{stop}) {
++                    return cache[key] = {native_text(field, stop, ctx), true};
 +                }
 +            }
 +            auto content = compile(through->content, ctx, depth + 1);
@@ -1163,7 +1437,15 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +    auto root = compiler.compile(data.parser.root());
 +    if (root.node == COMMON_PEG_INVALID_PARSER_ID || compiler.bound.size() != compiler.bodies.size() ||
 +        compiler.validated_tools.size() != compiler.parameters.size()) {
-+        auto error = compiler.encoding_errors.empty() ? "no supported native body binding" : compiler.encoding_errors.front();
++        std::string error;
++        for (const auto & [field, branches] : compiler.encoding_errors) {
++            if (compiler.validated_tools.count(field.first)) { continue; }
++            for (const auto & [stop, reason] : branches) {
++                if (!error.empty()) { error += "; "; }
++                error += field.first + "." + field.second + " [stop=" + json(stop).dump() + "]: " + reason;
++            }
++        }
++        if (error.empty()) { error = "no supported native body binding"; }
 +        throw std::invalid_argument("input_grammar: " + error);
 +    }
 +    compiler.output.set_root(root.node);
@@ -1226,10 +1508,18 @@ index 0000000000000000000000000000000000000000..beb2425ed425a28d141b9f9062670731
 +    data.grammar_allows_parallel = inputs.parallel_tool_calls;
 +}
 diff --git a/common/chat.cpp b/common/chat.cpp
-index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016300406e6 100644
+index c29948e..6b132cd 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -681,6 +681,9 @@ json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & t
+@@ -7,6 +7,7 @@
+ #include "common.h"
+ #include "ggml.h"
+ #include "json-schema-to-grammar.h"
++#include "json-schema.h"
+ #include "json.h"
+ #include "log.h"
+ #include "parsers/parsers.h"
+@@ -681,6 +682,9 @@ json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & t
              { "description", tool.description },
              { "parameters",  json::parse(tool.parameters) },
          };
@@ -1239,7 +1529,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
          if (tool.defer_loading) {
              function["defer_loading"] = true;
          }
-@@ -731,11 +734,30 @@ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & too
+@@ -731,11 +735,30 @@ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & too
                      throw std::invalid_argument("Expected 'defer_loading' to be a boolean, got " + defer.dump());
                  }
  
@@ -1270,7 +1560,16 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
                  });
              }
          }
-@@ -1815,8 +1837,25 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
+@@ -1603,6 +1626,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+                                                             const struct common_chat_templates_inputs & inputs) {
+     autoparser::generation_params params;
+     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
++    params.use_native_tool_grammar = std::any_of(inputs.tools.begin(), inputs.tools.end(),
++        [](const common_chat_tool & tool) { return tool.uses_tool_grammar(); });
+     const auto & tmpl =
+         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+     const auto & src             = tmpl.source();
+@@ -1815,8 +1840,34 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
  common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                 const struct common_chat_templates_inputs & inputs) {
      GGML_ASSERT(tmpls != nullptr);
@@ -1291,14 +1590,23 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
 +        }), tools.end());
 +    }
 +    const auto & effective = selected ? *selected : inputs;
-+    auto data = effective.use_jinja ? common_chat_templates_apply_jinja(tmpls, effective) :
-+                                     common_chat_templates_apply_legacy(tmpls, effective);
-+    common_chat_apply_tool_grammars(data, effective);
-+    return data;
++    try {
++        auto data = effective.use_jinja ? common_chat_templates_apply_jinja(tmpls, effective) :
++                                         common_chat_templates_apply_legacy(tmpls, effective);
++        common_chat_apply_tool_grammars(data, effective);
++        return data;
++    } catch (const common_chat_schema_reference_error & e) {
++        // A native parser may resolve the parameter document before sampling.
++        if (effective.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && std::any_of(effective.tools.begin(), effective.tools.end(),
++                [](const common_chat_tool & tool) { return tool.uses_tool_grammar(); })) {
++            throw std::invalid_argument(std::string("input_grammar: ") + e.what());
++        }
++        throw;
++    }
  }
  
  std::string common_chat_prompt::str() const {
-@@ -1951,6 +1990,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
+@@ -1951,6 +2002,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
      common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
      auto result = parser.parse(ctx);
  
@@ -1321,7 +1629,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
      if (result.fail()) {
          // During partial parsing, return partial results if any AST nodes were captured
          // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
-@@ -1991,6 +2046,11 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
+@@ -1991,6 +2058,11 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
          mapper = std::make_unique<common_chat_peg_mapper>(msg);
      }
      mapper->from_ast(ctx.ast, result);
@@ -1333,7 +1641,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
  
      if (ctx.is_debug()) {
          fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
-@@ -2021,6 +2081,9 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
+@@ -2021,6 +2093,9 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
      thinking_ends          = std::move(applied.thinking_end_tags);
  
      parser_params.format            = applied.format;
@@ -1344,7 +1652,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..a4063a0ba7b96d5a2886e1e3793da016
      parser_params.parser            = std::move(applied.parser);
  
 diff --git a/common/chat.h b/common/chat.h
-index fae6b62ef41856563b62cc6fa378ae76c39df967..7c45ebbda6b51991cd82da922c66eb112cc7faed 100644
+index fae6b62..7c45ebb 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -230,6 +230,10 @@ struct common_chat_tool {
@@ -1395,8 +1703,50 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..7c45ebbda6b51991cd82da922c66eb11
  common_chat_continuation common_chat_continuation_parse(const common_json & value);
  
  // DEPRECATED: only used in tests
+diff --git a/common/json-schema.cpp b/common/json-schema.cpp
+index ac69f66..1231aba 100644
+--- a/common/json-schema.cpp
++++ b/common/json-schema.cpp
+@@ -98,11 +98,11 @@ class common_chat_schema_builder {
+                     idx = target->size();
+                 }
+                 if (idx >= target->size()) {
+-                    fail(path, "cannot resolve $ref " + ref + ", " + sel + " is out of range");
++                    throw common_chat_schema_reference_error("JSON schema error at " + path + ": cannot resolve $ref " + ref + ", " + sel + " is out of range");
+                 }
+                 target = &target->at(idx);
+             } else {
+-                fail(path, "cannot resolve $ref " + ref + ", " + sel + " not found");
++                throw common_chat_schema_reference_error("JSON schema error at " + path + ": cannot resolve $ref " + ref + ", " + sel + " not found");
+             }
+         }
+         return *target;
+diff --git a/common/json-schema.h b/common/json-schema.h
+index b203e77..d9d7c70 100644
+--- a/common/json-schema.h
++++ b/common/json-schema.h
+@@ -6,6 +6,7 @@
+ #include <initializer_list>
+ #include <map>
+ #include <memory>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+
+@@ -228,5 +229,11 @@ struct common_chat_schema_document {
+ // A document shared by the PEG parsers built from its nodes, which it keeps alive
+ using common_chat_schema_document_ptr = std::shared_ptr<const common_chat_schema_document>;
+
++// Keep the public schema exception contract while letting the tool API
++// distinguish bad references from other template or runtime failures.
++struct common_chat_schema_reference_error : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++
+ // Throws std::runtime_error when the schema falls outside the supported subset.
+ common_chat_schema_document common_chat_schema_from_json(const common_json & schema);
 diff --git a/common/llguidance.cpp b/common/llguidance.cpp
-index 500bb09147b5e36328d3826a3a861e7896e52ee7..61a5d92e1dfd57ee89e0ba40fbb232927354f92d 100644
+index 500bb09..61a5d92 100644
 --- a/common/llguidance.cpp
 +++ b/common/llguidance.cpp
 @@ -1,5 +1,10 @@
@@ -1570,7 +1920,7 @@ index 500bb09147b5e36328d3826a3a861e7896e52ee7..61a5d92e1dfd57ee89e0ba40fbb23292
              GGML_ASSERT(((size_t) llama_vocab_n_tokens(vocab) + 31) / 32 * 4 ==
                          llg_matcher_get_mask_byte_size(ctx->grammar));
 diff --git a/common/parsers/gemma4.cpp b/common/parsers/gemma4.cpp
-index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72b4c4a9a1 100644
+index ff4dfad..9781f92 100644
 --- a/common/parsers/gemma4.cpp
 +++ b/common/parsers/gemma4.cpp
 @@ -26,7 +26,8 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
@@ -1583,7 +1933,7 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
  
      p.rule("gemma4-bool", p.tag(gemma4::BOOL, p.json_bool()));
  
-@@ -34,35 +35,41 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
+@@ -34,35 +35,44 @@ void gemma4_value_rules(common_chat_peg_builder & p) {
  
      p.rule("gemma4-number", p.tag(gemma4::NUMBER, p.json_number()));
  
@@ -1617,7 +1967,10 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
 +            p.choice({object_close, p.sequence({members, ws, object_close})})
          }));
      });
-+    p.value_codec("object", {object_value, object_open + ws, ws + object_close, separator + ws, key_name, key_colon + ws});
++    // Only sample unambiguous bare keys. The parser also reads quoted
++    // keys, for which the mapper removes the surrounding delimiters.
++    auto bare_key = p.chars("[^'\"<:} \\t\\r\\n]", 1, 1) + p.chars("[^:}]", 0, -1);
++    p.value_codec("object", {object_value, object_open + ws, ws + object_close, separator + ws, bare_key, key_colon + ws});
  
 -    p.rule("gemma4-array", [&]() {
 -        auto ws = p.space();
@@ -1637,14 +1990,13 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
  
      p.rule("gemma4-value", [&]() {
          return p.choice({
-@@ -332,23 +339,34 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+@@ -332,23 +342,33 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
      auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
      auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
      auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    // Sampling-only parameter constraints are intentionally absent from the Jinja tools.
 +    const bool use_native_tool_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
-+        std::any_of(inputs.tools.begin(), inputs.tools.end(), [](const json & tool) {
-+            return tool.contains("function") && tool.at("function").contains("input_grammar");
-+        });
++                                         inputs.use_native_tool_grammar;
  
      data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
 -        auto start = p.rule("start", p.optional(p.token("<|turn>") + p.literal("model\n")));
@@ -1679,7 +2031,7 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
          auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
  
          if (has_response_format) {
-@@ -360,6 +378,26 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+@@ -360,6 +380,26 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
  
          if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
              gemma4_value_rules(p);
@@ -1706,7 +2058,7 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
  
              auto tool_choice = p.choice();
  
-@@ -367,21 +405,22 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+@@ -367,21 +407,22 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
                  const auto & function = tool.at("function");
                  std::string  name     = function.at("name");
  
@@ -1739,7 +2091,7 @@ index ff4dfad6789e805f6adf9f27b1a22e35e2b5c261..937d2a46e51cacb0d0d58a07da8f9a72
              });
  
 diff --git a/common/parsers/minicpm5.cpp b/common/parsers/minicpm5.cpp
-index ef0fed7fcda5416c71d7e2aa749744d3bb94b9a2..cc111bba1fd9fafc25af6583fc18af6a16fe927c 100644
+index ef0fed7..643997d 100644
 --- a/common/parsers/minicpm5.cpp
 +++ b/common/parsers/minicpm5.cpp
 @@ -49,9 +49,11 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
@@ -1755,10 +2107,16 @@ index ef0fed7fcda5416c71d7e2aa749744d3bb94b9a2..cc111bba1fd9fafc25af6583fc18af6a
          }
  
          // Response format parser
-@@ -60,6 +62,19 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+@@ -60,12 +62,27 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
          }
  
          if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+-            // CDATA lets a value carry characters that would otherwise close the tag (e.g.
+-            // </param>); capture the inner text only, excluding the CDATA markers.
+-            auto string_value = p.choice({
+-                p.literal("<![CDATA[") + p.through(p.tool_arg_string_value(p.until("]]>")), "]]>") + p.tool_arg_close(p.literal("</param>")),
+-                p.negate(p.literal("<![CDATA[")) + p.through(p.tool_arg_string_value(p.until("</param>")), p.tool_arg_close(p.literal("</param>")))
+-            });
 +            auto text_state = p.prefix_state(true, true);
 +            p.prefix_tool(text_state, p.literal("<function"));
 +            auto first_state = text_state;
@@ -1772,11 +2130,57 @@ index ef0fed7fcda5416c71d7e2aa749744d3bb94b9a2..cc111bba1fd9fafc25af6583fc18af6a
 +            p.prefix_edge(header_state, generation_prompt, first_state);
 +            p.prefix_root(header_state);
 +
-             // CDATA lets a value carry characters that would otherwise close the tag (e.g.
-             // </param>); capture the inner text only, excluding the CDATA markers.
-             auto string_value = p.choice({
++            // Only the adjacent pair closes CDATA. A lone ]]> or </param> belongs to the value.
++            auto cdata_open  = p.literal("<![CDATA[");
++            auto cdata_close = p.tool_arg_close(p.literal("]]></param>"));
++            auto arg_close   = p.tool_arg_close(p.literal("</param>"));
++            auto string_value = p.rule("xml-arg-string", p.choice({
++                cdata_open + p.through(p.tool_arg_string_value(p.until(cdata_close)), cdata_close),
++                p.negate(cdata_open) + p.through(p.tool_arg_string_value(p.until(arg_close)), arg_close),
++            }));
+
+             auto tool_choice = p.choice();
+             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+@@ -75,12 +92,33 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+                 std::vector<common_peg_parser> arg_rules;
+                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                     auto value_parser = p.eps();
+-                    if (prop.schema->may_be_string()) {
+-                        value_parser = string_value;
+-                    } else {
++                    auto types = prop.schema->value_types();
++                    if (!types.has(common_chat_schema::TYPE_STRING)) {
+                         value_parser = p.tool_arg_json_value(
+                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema)
+-                            ) + p.tool_arg_close(p.literal("</param>"));
++                            ) + arg_close;
++                    } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
++                        value_parser = string_value;
++                    } else {
++                        // As in Qwen, wait for the close before committing a bare JSON value.
++                        // CDATA always selects the string branch, even for <![CDATA[null]]>.
++                        auto json_value = p.choice();
++                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
++                            json_value |= p.json_object();
++                        }
++                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
++                            json_value |= p.json_array();
++                        }
++                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
++                            json_value |= p.json_number();
++                        }
++                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
++                            json_value |= p.json_bool();
++                        }
++                        if (types.has(common_chat_schema::TYPE_NULL)) {
++                            json_value |= p.json_null();
++                        }
++                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
+                     }
+
+                     arg_rules.push_back(p.tool_arg(
 diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
-index 3256660fc53aa2090d1e9cdf8d2f6a66c54a2d63..080823092b498378f057e6d6530f5996f87a0005 100644
+index 3256660..0808230 100644
 --- a/common/parsers/qwen3-coder.cpp
 +++ b/common/parsers/qwen3-coder.cpp
 @@ -82,12 +82,15 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
@@ -1831,7 +2235,7 @@ index 3256660fc53aa2090d1e9cdf8d2f6a66c54a2d63..080823092b498378f057e6d6530f5996
                      starts     |= opener;
                  }
 diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
-index 924289097752d23d05cd344f4b27673e82a71f19..d48e24669cad874fb69294ace377b394cc694d97 100644
+index 9242890..d48e246 100644
 --- a/common/peg-parser.cpp
 +++ b/common/peg-parser.cpp
 @@ -1109,6 +1109,18 @@ void common_peg_arena::resolve_refs() {
@@ -1854,7 +2258,7 @@ index 924289097752d23d05cd344f4b27673e82a71f19..d48e24669cad874fb69294ace377b394
  
  std::string common_peg_arena::dump(common_peg_parser_id id) const {
 diff --git a/common/peg-parser.h b/common/peg-parser.h
-index b7e97083b386d9880b253e66125c961ac477f085..6aba58b36d648783d5f3613932693f2cd0dac981 100644
+index b7e9708..6aba58b 100644
 --- a/common/peg-parser.h
 +++ b/common/peg-parser.h
 @@ -6,6 +6,7 @@
@@ -1943,7 +2347,7 @@ index b7e97083b386d9880b253e66125c961ac477f085..6aba58b36d648783d5f3613932693f2c
      //   S -> ε
      common_peg_parser eps() { return add(common_peg_epsilon_parser{}); }
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984f424573199841633a7fb419ea5d5591..caf8897d78fcf3b33180d85018448643c7167051 100644
+index 078bfd9..caf8897 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -223,7 +223,10 @@ struct common_sampler * common_sampler_init(
@@ -1976,7 +2380,7 @@ index 078bfd984f424573199841633a7fb419ea5d5591..caf8897d78fcf3b33180d85018448643
      GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
  
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index db00050ca0846c644b60558b78e9487f0455cc47..17e3773bc4cfc78968464af3ed9da5dcd220f9a8 100644
+index db00050..17e3773 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -1458,7 +1458,8 @@ struct llama_grammar * llama_grammar_init_impl(
@@ -2001,7 +2405,7 @@ index db00050ca0846c644b60558b78e9487f0455cc47..17e3773bc4cfc78968464af3ed9da5dc
      // Check for left recursion (use post-factoring rule count)
      const size_t n_rules_total = vec_rules.size();
 diff --git a/src/llama-grammar.h b/src/llama-grammar.h
-index fedc709697e0e57f136dd3ff2c7475c6e52b3d6f..f4a3479102599b1a016b5865e6e7bb5a11fb0f28 100644
+index fedc709..f4a3479 100644
 --- a/src/llama-grammar.h
 +++ b/src/llama-grammar.h
 @@ -77,8 +77,8 @@ using llama_grammar_stacks     = std::vector<llama_grammar_stack>;
@@ -2061,7 +2465,7 @@ index fedc709697e0e57f136dd3ff2c7475c6e52b3d6f..f4a3479102599b1a016b5865e6e7bb5a
                   const std::string & piece);
  
 diff --git a/src/unicode.h b/src/unicode.h
-index 1983c42ae4814eaa839d7f0f07973fed49729264..f46abd031f6bf0a24259f0e2376bb5e23429a022 100644
+index 1983c42..f46abd0 100644
 --- a/src/unicode.h
 +++ b/src/unicode.h
 @@ -1,5 +1,7 @@
@@ -2086,7 +2490,7 @@ index 1983c42ae4814eaa839d7f0f07973fed49729264..f46abd031f6bf0a24259f0e2376bb5e2
  std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & cpts);
  std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101af9c84938 100644
+index 46fd38d..82ea30c 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -449,3 +449,9 @@ if (TARGET gguf-model-data)
@@ -2101,10 +2505,10 @@ index 46fd38d5f585170bceae9e6a648850dfdfa90fc5..82ea30cbbe47caeaa39a02e0d976101a
 +endif()
 diff --git a/tests/test-tool-input-grammar.cpp b/tests/test-tool-input-grammar.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46084ed634
+index 0000000..aee833a
 --- /dev/null
 +++ b/tests/test-tool-input-grammar.cpp
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,874 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
@@ -2129,7 +2533,10 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +    text << stream.rdbuf();
 +    return json::parse(text.str());
 +}
-+static const std::vector<std::string> pieces = {"<tool_call>", "</tool_call>", "\\n", "\\\"", "<function", "</param>", "</function>"};
++static const std::vector<std::string> pieces = {
++    "<tool_call>", "</tool_call>", "\\n", "\\\"", "<function", "</param>", "</function>",
++    "<![CDATA[", "]]></param>", "]]>", "<|\"|>", "<|tool_call>", "<tool_call|>",
++};
 +
 +static matcher_ptr matcher(const std::string & grammar) {
 +    LlgConstraintInit init;
@@ -2247,6 +2654,52 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +    bool failed = false;
 +    try { action(); } catch (const std::exception &) { failed = true; }
 +    assert(failed);
++}
++
++// The same tagged field can have several native encodings. Exercise the
++// compiler on a small PEG, without relying on a particular model template.
++static void test_shared_text_encodings() {
++    auto probe = tool("probe");
++    probe["function"]["parameters"] = json::parse(R"({
++        "type":"object","required":["id","value"],"properties":{
++            "id":{"type":"string"},
++            "value":{"anyOf":[{"type":"string"},{"type":"object","properties":{"x":{"type":"integer"}},
++                     "required":["x"],"additionalProperties":false}]}
++        }})");
++    common_chat_templates_inputs inputs;
++    inputs.tools = common_chat_tools_parse_oaicompat(json::array({probe}));
++    common_chat_set_tool_parameter_constraints(inputs.tools, json::parse(R"({"probe":{"id":{"enum":["x"]}}})"));
++    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    common_chat_params data;
++    data.parser = build_chat_peg_parser([](common_chat_peg_builder & p) {
++        auto at = p.literal("@");
++        auto start = p.prefix_state(false, false);
++        p.prefix_tool(start, at);
++        p.prefix_root(start);
++        auto header = at + p.tool_name(p.literal("probe"));
++        auto id = p.tool_arg(p.tool_arg_name(p.literal("id")) + p.literal("=") +
++            p.through(p.tool_arg_string_value(p.until(";")), p.tool_arg_close(p.literal(";"))));
++        auto text = p.through(p.tool_arg_string_value(p.until("!")), p.tool_arg_close(p.literal("!")));
++        auto unsafe = p.literal("raw:") + p.tool_arg_string_value(p.until("?")) + p.tool_arg_close(p.literal("?"));
++        auto section = [&](const char * label, const char * close) {
++            auto object = p.tool_arg_json_value(p.json_object()) + p.tool_arg_close(p.literal(close));
++            auto arg = p.tool_arg(p.tool_arg_name(p.literal("value")) + p.literal("=") + p.choice({object, text, unsafe}));
++            return p.literal(label) + p.tool_args(id + arg);
++        };
++        auto separate = section("A", "~");
++        auto shared = section("B", "!");
++        return p.trigger_rule("call", header + (separate | shared)) + p.end();
++    });
++    common_chat_apply_tool_grammars(data, inputs);
++    // The unencodable raw alternative cannot invalidate the native text.
++    check(data, "@probeAid=x;value=hello!", true);
++    check(data, "@probeBid=x;value=hello!", true);
++    // Only B shares its closing marker with JSON. Reusing the same through
++    // node must not copy either context's reserved prefixes into the other.
++    check(data, R"(@probeAid=x;value={plain!)", true);
++    check(data, R"(@probeBid=x;value={plain!)", false);
++    check(data, R"(@probeBid=x;value={"x":1}!)", true);
++    check(data, R"(@probeBid=x;value={"x":false}!)", false);
 +}
 +
 +static void test_parameter_constraints() {
@@ -2420,6 +2873,264 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +    }
 +}
 +
++// Keep the shapes that matter for the native parser: references under a
++// dictionary, a tagged union, and a sibling that can be either text or JSON.
++static json decision_tool() {
++    auto decision = tool("make_decision");
++    decision["function"]["parameters"] = json::parse(R"({
++        "type":"object","additionalProperties":false,
++        "properties":{
++            "model_hint":{"type":"string"},
++            "questions":{"type":"object","additionalProperties":{"anyOf":[
++                {"$ref":"#/$defs/Noul"},{"$ref":"#/$defs/Score"}]}},
++            "state":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/JsonValue"}},
++                              {"type":"array","items":{"$ref":"#/$defs/JsonValue"}}]}
++        },
++        "required":["questions","state"],
++        "$defs":{
++            "JsonValue":{},
++            "Noul":{"type":"object","properties":{"instructions":{"type":"string"},"type":{"type":"string","enum":["noul"]}},
++                    "required":["instructions","type"],"additionalProperties":false},
++            "Score":{"type":"object","properties":{"instructions":{"type":"string"},"type":{"type":"string","enum":["score"]},
++                     "criteria":{"type":"array","items":{"type":"string"},"minItems":2}},
++                     "required":["instructions","type","criteria"],"additionalProperties":false}
++        }
++    })");
++    return decision;
++}
++
++// A restriction on model_hint must not recompile the other arguments without
++// their original $defs or collapse the mixed state parameter to plain text.
++static void test_decision_hint() {
++    const auto limits = json::parse(R"({"make_decision":{"model_hint":{"enum":["private-id"]}}})");
++    const auto p = apply("Qwen3.5-4B.jinja", json::array({decision_tool()}), true, false, false, "", false, limits);
++    assert(p.prompt.str().find("private-id") == std::string::npos);
++    const auto questions = json::parse(R"({"q":{"instructions":"choose","type":"noul"}})");
++    const auto call = [&](const std::string & hint, const std::string & state) {
++        return "<tool_call>\n<function=make_decision>\n<parameter=questions>\n" + questions.dump() +
++               "\n</parameter>\n<parameter=state>\n" + state + "\n</parameter>\n" +
++               (hint.empty() ? "" : "<parameter=model_hint>\n" + hint + "\n</parameter>\n") +
++               "</function>\n</tool_call>";
++    };
++    for (const auto & state : json::parse(R"(["ready",{"ready":true},[1,2]])")) {
++        const auto text = call("private-id", state.is_string() ? state.get<std::string>() : state.dump());
++        check(p, text, true);
++        const auto args = json::parse(parse(p, text).tool_calls.at(0).arguments);
++        assert(args.at("model_hint") == "private-id" && args.at("questions") == questions && args.at("state") == state);
++    }
++    check(p, call("", "ready"), true);
++    check(p, call("bad-id", "ready"), false);
++
++    auto annotated = decision_tool();
++    auto & schema = annotated["function"]["parameters"];
++    schema["$defs"]["Text"] = json{{"type","string"},{"minLength",2}};
++    schema["$defs"]["Payload"] = json::parse(R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})");
++    auto & annotated_state = schema["properties"]["state"];
++    annotated_state = json::parse(R"({"$ref":"#/$defs/Text","title":"State","description":"Raw state"})");
++    auto apply_annotated = [&]() {
++        return apply("Qwen3.5-4B.jinja", json::array({annotated}), true, false, false, "", false, limits);
++    };
++    auto named_text = apply_annotated();
++    check(named_text, call("private-id","ready"), true);
++    check(named_text, call("private-id","x"), false);
++    annotated_state = json::parse(R"({"anyOf":[{"type":"string"},{"$ref":"#/$defs/Payload"}]})");
++    auto mixed_ref = apply_annotated();
++    check(mixed_ref, call("private-id","ready"), true);
++    check(mixed_ref, call("private-id",R"({"n":1})"), true);
++    check(mixed_ref, call("private-id",R"({"n":"bad"})"), false);
++    annotated_state = json::parse(R"({"$ref":"#/$defs/Missing","title":"Absent"})");
++    try {
++        apply_annotated();
++        throw std::runtime_error("missing reference was accepted");
++    } catch (const std::invalid_argument & e) {
++        assert(std::string(e.what()).find("Missing") != std::string::npos);
++    }
++
++    auto restricted = decision_tool();
++    auto & state = restricted["function"]["parameters"]["properties"]["state"];
++    state = json::parse(R"({"anyOf":[{"type":"string"},{"type":"object","properties":{"x":{"type":"integer"}},
++                         "required":["x"],"additionalProperties":false}]})");
++    const auto bounded = apply("Qwen3.5-4B.jinja", json::array({restricted}), true, false, false, "", false, limits);
++    check(bounded, call("private-id", R"({"x":2})"), true);
++    check(bounded, call("private-id", R"({"x":"bad"})"), false);
++
++    state = json::parse(R"({"anyOf":[{"type":"string","enum":["x\n</parameter>\ny"]},{"type":"null"}]})");
++    expect_error([&] { apply("Qwen3.5-4B.jinja", json::array({restricted}), true, false, false, "", false, limits); });
++}
++
++// Codex's full apply_patch grammar. Unlike a deletion-only example, an add
++// line can contain arbitrary bytes up to LF, including a native delimiter.
++static const char * codex_patch = R"lark(start: begin_patch hunk+ end_patch
++begin_patch: "*** Begin Patch" LF
++end_patch: "*** End Patch" LF?
++
++hunk: add_hunk | delete_hunk | update_hunk
++add_hunk: "*** Add File: " filename LF add_line+
++delete_hunk: "*** Delete File: " filename LF
++update_hunk: "*** Update File: " filename LF change_move? change?
++
++filename: /(.+)/
++add_line: "+" /(.*)/ LF -> line
++
++change_move: "*** Move to: " filename LF
++change: (change_context | change_line)+ eof_line?
++change_context: ("@@" | "@@ " /(.+)/) LF
++change_line: ("+" | "-" | " ") /(.*)/ LF
++eof_line: "*** End of File" LF
++
++%import common.LF
++)lark";
++
++// From the Codex declarations, without descriptions. Only apply_patch owns
++// an input grammar. No dynamic parameter rules are present in this catalog.
++static json codex_tools(const std::string & lark) {
++    auto exec = tool("exec_command");
++    exec["function"]["parameters"] = json::parse(R"({
++        "type":"object","required":["cmd"],"additionalProperties":false,
++        "properties":{
++            "cmd":{"type":"string"},"justification":{"type":"string"},"login":{"type":"boolean"},
++            "max_output_tokens":{"type":"number"},"prefix_rule":{"type":"array","items":{"type":"string"}},
++            "sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"]},
++            "shell":{"type":"string"},"tty":{"type":"boolean"},"workdir":{"type":"string"},"yield_time_ms":{"type":"number"}
++        }
++    })");
++    auto plan = tool("update_plan");
++    plan["function"]["parameters"] = json::parse(R"({
++        "type":"object","required":["plan"],"additionalProperties":false,
++        "properties":{"explanation":{"type":"string"},"plan":{"type":"array","items":{
++            "type":"object","required":["step","status"],"additionalProperties":false,
++            "properties":{"status":{"type":"string"},"step":{"type":"string"}}
++        }}}
++    })");
++    auto nullable = tool("read_file");
++    nullable["function"]["parameters"]["properties"]["path"] = json::parse(
++        R"({"anyOf":[{"type":"string"},{"type":"null"}]})");
++    return json::array({exec, plan, tool("apply_patch", lark), decision_tool(), nullable});
++}
++
++static void expect_compile_error(const std::string & file, const json & tools, const json & limits = {}) {
++    expect_error([&] {
++        auto p = apply(file, tools, false, true, false, "", false, limits);
++        auto m = matcher(grammar(p));
++        if (const auto * error = llg_matcher_get_error(m.get())) { throw std::runtime_error(error); }
++    });
++}
++
++static void test_codex_siblings() {
++    const auto tools = codex_tools(codex_patch);
++    const std::string patch = "*** Begin Patch\n*** Add File: a.txt\n+<tag>\n*** Delete File: old.txt\n*** End Patch";
++    const auto call = [](const std::string & name, const std::string & key, const std::string & value) {
++        return "<tool_call>\n<function=" + name + ">\n<parameter=" + key + ">\n" + value +
++               "\n</parameter>\n</function>\n</tool_call>";
++    };
++    for (const auto * file : {"Qwen3-Coder.jinja", "Qwen3.5-4B.jinja"}) {
++        std::cerr << "Testing full Codex patch and sibling tools: " << file << "\n";
++        const auto p = apply(file, tools, false, true);
++        const auto text = call("apply_patch", "input", patch);
++        check(p, text, true);
++        assert(json::parse(parse(p, text).tool_calls.at(0).arguments).at("input") == patch);
++        check(p, call("apply_patch", "input", "*** Begin Patch\n*** End Patch"), false);
++        check(p, call("exec_command", "cmd", "echo x\nprintf '<tag>'"), true);
++        check(p, call("update_plan", "plan", R"([{"status":"completed","step":"read"}])"), true);
++        check(p, call("read_file", "path", "null"), true);
++        assert(json::parse(parse(p, call("read_file", "path", "null")).tool_calls.at(0).arguments).at("path").is_null());
++    }
++    // A real patch can contain both "]]></param>" and Gemma's quote token.
++    // Reject even with no siblings, so a broken sibling cannot make this pass.
++    for (const auto * file : {"openbmb-MiniCPM5-1B.jinja", "google-gemma-4-31B-it.jinja"}) {
++        expect_compile_error(file, json::array({tool("apply_patch", codex_patch)}));
++        try {
++            apply(file, tools, false, true);
++            throw std::runtime_error("unsafe full patch language was accepted");
++        } catch (const std::invalid_argument & e) {
++            const std::string reason = e.what();
++            assert(reason.find("apply_patch.input") != std::string::npos);
++            assert(reason.find("stop=") != std::string::npos);
++            assert(reason.find("exec_command") == std::string::npos);
++        }
++    }
++    std::cerr << "Testing Gemma sibling tools with a delimiter-safe grammar\n";
++    const auto gemma = apply("google-gemma-4-31B-it.jinja", codex_tools("start: \"safe\""), false, true);
++    check(gemma, R"(<|tool_call>call:apply_patch{input:<|"|>safe<|"|>}<tool_call|>)", true);
++    check(gemma, R"(<|tool_call>call:apply_patch{input:<|"|>unsafe<|"|>}<tool_call|>)", false);
++    check(gemma, R"(<|tool_call>call:exec_command{cmd:<|"|>echo '<tag>'<|"|>}<tool_call|>)", true);
++    check(gemma, R"(<|tool_call>call:update_plan{plan:[{status:<|"|>done<|"|>,step:<|"|>read<|"|>}]}<tool_call|>)", true);
++    check(gemma, "<|tool_call>call:read_file{path:null}<tool_call|>", true);
++    const std::string decision = R"(<|tool_call>call:make_decision{questions:{q:{instructions:<|"|>choose<|"|>,type:<|"|>noul<|"|>}},)"
++                                 R"(state:{ready:[true,{ok:null}]}}<tool_call|>)";
++    check(gemma, decision, true);
++    const auto args = json::parse(parse(gemma, decision).tool_calls.at(0).arguments);
++    assert(args.at("questions").at("q").at("instructions") == "choose");
++    assert(args.at("state") == json::parse(R"({"ready":[true,{"ok":null}]})"));
++}
++
++static void test_gemma_fields() {
++    const std::string file = "google-gemma-4-31B-it.jinja";
++    auto probe = tool("probe");
++    probe["function"]["parameters"] = json::parse(R"({
++        "type":"object","additionalProperties":false,"required":["z","label","Label","a"],
++        "properties":{
++            "z":{"type":"string"},
++            "label":{"type":"string"},
++            "Label":{"type":"string"},
++            "a":{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}
++        }
++    })");
++    const auto tools = json::array({probe});
++    const auto limits = json::parse(R"({"probe":{"z":{"enum":["private-id"]}}})");
++    const auto p = apply(file, tools, false, true, false, "", false, limits);
++    // Native key ordering is stable and case-insensitive. In particular,
++    // "label" precedes "Label" because the declaration lists it first.
++    const std::string start = R"(<|tool_call>call:probe{a:{text:<|"|>one, <two><|"|>},)";
++    const std::string labels = R"(label:<|"|>first<|"|>,Label:<|"|>second<|"|>,)";
++    const std::string end = R"(z:<|"|>private-id<|"|>}<tool_call|>)";
++    const auto text = start + labels + end;
++    check(p, text, true);
++    const auto args = json::parse(parse(p, text).tool_calls.at(0).arguments);
++    assert(args.at("a").at("text") == "one, <two>" && args.at("label") == "first" &&
++           args.at("Label") == "second" && args.at("z") == "private-id");
++    check(p, start + labels + R"(z:<|"|>wrong<|"|>}<tool_call|>)", false);
++    check(p, start + R"(Label:<|"|>second<|"|>,label:<|"|>first<|"|>,)" + end, false);
++    // The generic mapper removes quotes from a quoted dictionary key.
++    // A bare schema key that would alias a different name must not be sampled.
++    auto alias = probe;
++    alias["function"]["parameters"]["properties"]["'z'"] = json{{"type","string"}};
++    expect_compile_error(file, json::array({alias}), limits);
++
++    auto collision = limits;
++    collision["probe"]["z"]["enum"][0] = R"(a<|"|>b)";
++    expect_compile_error(file, tools, collision);
++
++    // A dynamic rule on one leaf must not force its ordinary sibling to
++    // prove that the entire free-text language fits Gemma's delimiter.
++    auto nested = tool("settings");
++    nested["function"]["parameters"] = json::parse(R"({
++        "type":"object","properties":{"config":{"type":"object","properties":{
++            "id":{"type":"string"},"note":{"type":"string"}},"required":["id","note"]}},
++        "required":["config"]
++    })");
++    const auto rules = json::parse(R"({"settings":{"config":{"properties":{"id":{"enum":["yes"]}}}}})");
++    const auto settings = apply(file, json::array({nested}), false, false, false, "", false, rules);
++    check(settings, R"(<|tool_call>call:settings{config:{id:<|"|>yes<|"|>,note:<|"|>ok<|"|>}}<tool_call|>)", true);
++    check(settings, R"(<|tool_call>call:settings{config:{id:<|"|>no<|"|>,note:<|"|>ok<|"|>}}<tool_call|>)", false);
++}
++
++static void test_repeated_call_mask() {
++    auto probe = tool("probe");
++    probe["function"]["parameters"] = json::parse(
++        R"({"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false})");
++    const auto limits = json::parse(R"({"probe":{"id":{"enum":["x"]}}})");
++    const std::string call = "<tool_call>\n{\"name\":\"probe\",\"arguments\":{\"id\":\"x\"}}\n</tool_call>";
++    for (bool parallel : {false, true}) {
++        const auto p = apply("Qwen-Qwen2.5-7B-Instruct.jinja", json::array({probe}), false, parallel, false, "", false, limits);
++        // check() computes the mask after the final byte as well as before
++        // every token. The first block must allow EOS even in parallel mode.
++        check(p, call, true);
++        check(p, call + call, parallel);
++        if (parallel) { assert(parse(p, call + call).tool_calls.size() == 2); }
++    }
++}
++
 +static void test_speculative_end_token(const char * grammar) {
 +    auto params = llama_model_default_params();
 +    params.vocab_only = true;
@@ -2471,6 +3182,13 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +    char error[2048];
 +    tokenizer = llg_new_tokenizer(&ti, error, sizeof(error));
 +    if (!tokenizer) { throw std::runtime_error(error); }
++    test_shared_text_encodings();
++    test_decision_hint();
++    test_codex_siblings();
++    std::cerr << "Testing Gemma key order and nested free text\n";
++    test_gemma_fields();
++    std::cerr << "Testing parallel single-tool masks\n";
++    test_repeated_call_mask();
 +    test_parameter_constraints();
 +
 +    const std::string recursive = "start: expr\nexpr: NUMBER | \"(\" expr \"+\" expr \")\"\nNUMBER: /[0-9]+/\n%ignore /[ ]+/";
@@ -2560,11 +3278,7 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +        const auto & tools = entry.at("tools");
 +        std::cerr << "Testing runtime format: " << profile << "\n";
 +        if (entry.value("compile_error", false)) {
-+            expect_error([&] {
-+                auto p = apply(file, tools, false, true, false, profile);
-+                auto failed = matcher(grammar(p));
-+                if (llg_matcher_get_error(failed.get())) { throw std::runtime_error(llg_matcher_get_error(failed.get())); }
-+            });
++            expect_compile_error(file, tools);
 +            continue;
 +        }
 +        auto p = apply(file, tools, false, true, false, profile);
@@ -2580,24 +3294,35 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +            if (json::parse(msg.tool_calls[0].arguments) != sample.at("arguments")) {
 +                throw std::runtime_error("mapping mismatch " + msg.tool_calls[0].arguments);
 +            }
-+            // Streaming deltas must concatenate to the exact final arguments.
-+            std::string previous;
-+            for (size_t i = 0; i < text.size(); ++i) {
++            // Replay each byte boundary through the same diff operation as
++            // server-task.cpp, including the final flush after the last byte.
++            common_chat_msg previous;
++            std::string emitted;
++            const auto append = [&](const common_chat_msg & next) {
++                if (next.empty()) { return; }
++                for (const auto & diff : common_chat_msg_diff::compute_diffs(previous, next)) {
++                    emitted += diff.tool_call_delta.arguments;
++                }
++                previous = next;
++            };
++            for (size_t i = 1; i <= text.size(); ++i) {
 +                // Do not split UTF-8 inside a code point: actual incomplete-token
 +                // bytes are buffered by the server before response parsing.
-+                if (i && (static_cast<unsigned char>(text[i]) & 0xc0) == 0x80) { continue; }
++                if (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xc0) == 0x80) { continue; }
 +                auto partial = parse(p, text.substr(0, i), true);
++                append(partial);
 +                if (partial.tool_calls.empty()) { continue; }
 +                assert(partial.tool_calls[0].name == msg.tool_calls[0].name);
 +                const auto & current = partial.tool_calls[0].arguments;
-+                if (current.compare(0, previous.size(), previous) != 0 ||
++                if (current != emitted ||
 +                    msg.tool_calls[0].arguments.compare(0, current.size(), current) != 0) {
 +                    throw std::runtime_error("non-monotonic stream in " + profile + " at byte " + std::to_string(i) +
-+                        ": previous=" + json(previous).dump() + " current=" + json(current).dump() +
++                        ": emitted=" + json(emitted).dump() + " current=" + json(current).dump() +
 +                        " final=" + json(msg.tool_calls[0].arguments).dump());
 +                }
-+                previous = current;
 +            }
++            append(msg);
++            assert(emitted == msg.tool_calls[0].arguments);
 +            auto single = apply(file, tools, true, false, false, profile);
 +            check(single, text, true);
 +            check(single, answer, false);
@@ -2659,7 +3384,7 @@ index 0000000000000000000000000000000000000000..944d5499b813485d7b3e4058cfc36f46
 +    catch (const std::exception & e) { std::cerr << e.what() << "\n"; return 1; }
 +}
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..534ff6b6ec4efea73e4c453227f47eb347d26ced 100644
+index af3ecd6..534ff6b 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -1592,9 +1592,15 @@ json oaicompat_chat_params_parse(
@@ -2688,7 +3413,7 @@ index af3ecd6cdbcf5e8e5664ae02a0cb3f619214b3ec..534ff6b6ec4efea73e4c453227f47eb3
      }
      if (!out_session.grammar().empty()) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d6be6561b03df6099866945530db15653005f941..13d4bf711116afd8b6d88ca3238828b2974b4c4a 100644
+index d6be656..13d4bf7 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -5694,6 +5694,12 @@ static json get_res_props(const server_context_meta & meta, const common_params

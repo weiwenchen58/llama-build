@@ -1,8 +1,8 @@
 diff --git a/parser/src/api.rs b/parser/src/api.rs
-index 1eb234a..a9540f7 100644
+index 1eb234a..835e814 100644
 --- a/parser/src/api.rs
 +++ b/parser/src/api.rs
-@@ -72,6 +72,13 @@ pub struct GrammarWithLexer {
+@@ -72,6 +72,16 @@ pub struct GrammarWithLexer {
      /// The Lark grammar that the grammar should generate.
      /// When this is set, nodes and rx_nodes must be empty.
      pub lark_grammar: Option<String>,
@@ -13,20 +13,27 @@ index 1eb234a..a9540f7 100644
 +    /// rejects a body language that could collide with it (including overlaps).
 +    #[serde(default)]
 +    pub tool_input_stop: Option<String>,
++    /// Negative lookahead at the start of a native text value, before its closing delimiter.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub tool_input_forbidden_prefixes: Vec<String>,
      // #[serde(flatten)]
      // pub options: LLGuidanceOptions,
  }
 diff --git a/parser/src/earley/from_guidance.rs b/parser/src/earley/from_guidance.rs
-index 734ca86..f2d1fcc 100644
+index 734ca86..44bfd92 100644
 --- a/parser/src/earley/from_guidance.rs
 +++ b/parser/src/earley/from_guidance.rs
-@@ -19,18 +19,18 @@ struct CompileCtx {
+@@ -19,18 +19,22 @@ struct CompileCtx {
  }
  
  impl CompileCtx {
 -    fn run_one(&mut self, input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
 +    fn run_one(&mut self, mut input: GrammarWithLexer) -> Result<(SymIdx, LexemeClass)> {
          let builder = std::mem::take(&mut self.builder).unwrap();
++        ensure!(
++            input.tool_input_forbidden_prefixes.is_empty() || input.tool_input_mode.as_deref() == Some("native_text"),
++            "tool_input_forbidden_prefixes requires native_text mode"
++        );
  
 -        let res = if let Some(lark) = input.lark_grammar {
 +        let mut res = if let Some(lark) = input.lark_grammar {
@@ -43,7 +50,7 @@ index 734ca86..f2d1fcc 100644
              }
              #[cfg(not(feature = "lark"))]
              {
-@@ -38,11 +38,26 @@ impl CompileCtx {
+@@ -38,11 +42,30 @@ impl CompileCtx {
                  bail!("lark_grammar is not supported in this build")
              }
          } else if let Some(json_schema) = input.json_schema {
@@ -53,7 +60,11 @@ index 734ca86..f2d1fcc 100644
 +                Some("raw") => crate::json::compiler::raw_string_to_llg(builder, json_schema, None)?,
 +                Some("native_text") => {
 +                    let stop = input.tool_input_stop.take().ok_or_else(|| anyhow::anyhow!("missing text delimiter"))?;
-+                    crate::json::compiler::raw_string_to_llg(builder, json_schema, Some(&stop))?
++                    crate::json::compiler::raw_string_to_llg(
++                        builder,
++                        json_schema,
++                        Some((&stop, &input.tool_input_forbidden_prefixes)),
++                    )?
 +                }
 +                _ => bail!("JSON schema only supports raw string mode or ordinary JSON"),
 +            }
@@ -71,6 +82,30 @@ index 734ca86..f2d1fcc 100644
          res.builder.check_limits()?;
  
          let grammar_id = res.builder.grammar.sym_props(res.start_node).grammar_id;
+@@ -238,3 +261,23 @@ fn compile_grammar(
+
+     Ok(grammars)
+ }
++
++#[test]
++fn native_text_prefix_byte_limits() {
++    let validate = |prefix: String| {
++        let mut input = GrammarWithLexer::from_json_schema(serde_json::json!({"type": "string"}));
++        input.tool_input_mode = Some("native_text".into());
++        input.tool_input_stop = Some("</param>".into());
++        input.tool_input_forbidden_prefixes = vec!["<![CDATA[".into(), prefix];
++        GrammarInit::Serialized(TopLevelGrammar::from_grammar(input))
++            .validate(None, ParserLimits::default())
++            .into_error()
++    };
++
++    assert_eq!(validate("x".into()), None);
++    assert_eq!(validate("界".repeat(21)), None);
++    for invalid in [String::new(), "x".repeat(64), "界".repeat(21) + "x"] {
++        let bytes = invalid.len();
++        assert!(validate(invalid).is_some(), "accepted a {bytes}-byte prefix");
++    }
++}
 diff --git a/parser/src/earley/grammar.rs b/parser/src/earley/grammar.rs
 index 9632d2e..6fe4e31 100644
 --- a/parser/src/earley/grammar.rs
@@ -172,7 +207,7 @@ index 9632d2e..6fe4e31 100644
          Grammar {
              name,
 diff --git a/parser/src/json/compiler.rs b/parser/src/json/compiler.rs
-index f505e15..38ca577 100644
+index f505e15..91ae04f 100644
 --- a/parser/src/json/compiler.rs
 +++ b/parser/src/json/compiler.rs
 @@ -15,6 +15,19 @@ use super::RetrieveWrapper;
@@ -195,13 +230,17 @@ index f505e15..38ca577 100644
  // TODO: grammar size limit
  // TODO: array maxItems etc limits
  // TODO: schemastore/src/schemas/json/BizTalkServerApplicationSchema.json - this breaks 1M fuel on lexer, why?!
-@@ -60,6 +73,69 @@ struct Compiler {
+@@ -60,6 +73,86 @@ struct Compiler {
      string_cache: Option<NodeRef>,
  }
  
 +/// Reuse JSON Schema string normalization, patterns, enums and length checks,
 +/// but expose decoded UTF-8 for a native unescaped parameter value.
-+pub(crate) fn raw_string_to_llg(builder: GrammarBuilder, schema: Value, native_stop: Option<&str>) -> Result<GrammarResult> {
++pub(crate) fn raw_string_to_llg(
++    builder: GrammarBuilder,
++    schema: Value,
++    native_text: Option<(&str, &[String])>,
++) -> Result<GrammarResult> {
 +    let options = JsonCompileOptions::default();
 +    let built = build_schema(schema, &options)?;
 +    if !built.warnings.is_empty() { bail!("raw schema has unsupported constraints: {:?}", built.warnings); }
@@ -236,10 +275,16 @@ index f505e15..38ca577 100644
 +        }
 +    }
 +    let mut rx = regex(&compiler, &built.schema)?;
-+    if let Some(stop) = native_stop {
++    if let Some((stop, forbidden_prefixes)) = native_text {
 +        // A free-text field ends at the first delimiter. Also exclude suffixes
 +        // that would complete one early when the closing delimiter is appended.
-+        if stop.is_empty() || stop.len() > 63 { bail!("invalid native text delimiter"); }
++        let marker_bytes = 1..=63;
++        if !marker_bytes.contains(&stop.len()) {
++            bail!("invalid native text delimiter");
++        }
++        if forbidden_prefixes.iter().any(|p| !marker_bytes.contains(&p.len())) {
++            bail!("native text prefix must contain 1..63 bytes");
++        }
 +        // The schema already checks UTF-8. Match bytes here so a complete stop
 +        // kills the branch immediately even for large maxLength values.
 +        let any = RegexAst::Not(Box::new(RegexAst::NoMatch));
@@ -255,6 +300,13 @@ index f505e15..38ca577 100644
 +        // Consume the delimiter in this lexeme. A greedy free-text lexeme alone
 +        // would commit a partial closing marker as text before seeing its end.
 +        rx = RegexAst::Concat(vec![rx, RegexAst::Literal(stop.to_string())]);
++        // Match the PEG lookahead against the whole lexeme, including the stop.
++        // A reserved opener is legal anywhere after the start of the value.
++        if !forbidden_prefixes.is_empty() {
++            let prefixes = forbidden_prefixes.iter().cloned().map(RegexAst::Literal).collect();
++            let reserved = RegexAst::Concat(vec![RegexAst::Or(prefixes), any]);
++            rx = RegexAst::And(vec![rx, RegexAst::Not(Box::new(reserved))]);
++        }
 +    }
 +    let id = compiler.builder.add_grammar(LLGuidanceOptions::default(), RegexAst::NoMatch)?;
 +    let root = compiler.ast_lexeme(rx)?;
@@ -265,7 +317,7 @@ index f505e15..38ca577 100644
  macro_rules! cache {
      ($field:expr, $gen:expr) => {{
          if $field.is_none() {
-@@ -291,11 +367,7 @@ impl Compiler {
+@@ -291,11 +384,7 @@ impl Compiler {
          let rx = rx_int_range(minimum, maximum).with_context(|| {
              format!("Failed to generate regex for integer range: min={minimum:?}, max={maximum:?}")
          })?;
@@ -278,7 +330,7 @@ index f505e15..38ca577 100644
      }
  
      fn json_number(&mut self, num: &NumberSchema) -> Result<RegexAst> {
-@@ -312,11 +384,7 @@ impl Compiler {
+@@ -312,11 +401,7 @@ impl Compiler {
                      "Failed to generate regex for float range: min={minimum:?}, max={maximum:?}"
                  )
              })?;

@@ -1345,7 +1345,7 @@
     "accept": [],
     "reject": [],
     "compile_error": true,
-    "note": "The full PATH language can contain ]]>; raw CDATA must reject rather than narrow it."
+    "note": "PATH can contain both </param> and ]]></param>; reject instead of narrowing its language."
   },
   {
     "profile": "example-new-format",
@@ -1451,6 +1451,34 @@
             "definition": "start: \"a</param><div>b</div>\""
           }
         }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "echo",
+          "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "mixed",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "anyOf": [{"type": "string"}, {"type": "null"}, {"type": "object"}, {"type": "array"}]
+              }
+            },
+            "required": ["value"],
+            "additionalProperties": false
+          }
+        }
       }
     ],
     "accept": [
@@ -1460,9 +1488,67 @@
         "arguments": {
           "input": "a</param><div>b</div>"
         }
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\">plain</param></function>",
+        "name": "echo",
+        "arguments": {"text": "plain"}
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\">left ]]> right</param></function>",
+        "name": "echo",
+        "arguments": {"text": "left ]]> right"}
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\">x<![CDATA[X</param></function>",
+        "name": "echo",
+        "arguments": {"text": "x<![CDATA[X"}
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\"><![CDATA</param></function>",
+        "name": "echo",
+        "arguments": {"text": "<![CDATA"}
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\"><![CDATA[left </param> ]]> right]]></param></function>",
+        "name": "echo",
+        "arguments": {"text": "left </param> ]]> right"}
+      },
+      {
+        "text": "<function name=\"echo\"><param name=\"text\"><![CDATA[<x><![CDATA[a\n\"b\"]]></x>]]></param></function>",
+        "name": "echo",
+        "arguments": {"text": "<x><![CDATA[a\n\"b\"]]></x>"}
+      },
+      {
+        "text": "<function name=\"mixed\"><param name=\"value\">null</param></function>",
+        "name": "mixed",
+        "arguments": {"value": null}
+      },
+      {
+        "text": "<function name=\"mixed\"><param name=\"value\"><![CDATA[null]]></param></function>",
+        "name": "mixed",
+        "arguments": {"value": "null"}
+      },
+      {
+        "text": "<function name=\"mixed\"><param name=\"value\">{\"ready\":true}</param></function>",
+        "name": "mixed",
+        "arguments": {"value": {"ready": true}}
+      },
+      {
+        "text": "<function name=\"mixed\"><param name=\"value\">[1,2]</param></function>",
+        "name": "mixed",
+        "arguments": {"value": [1, 2]}
+      },
+      {
+        "text": "<function name=\"mixed\"><param name=\"value\"><![CDATA[{\"ready\":true}]]></param></function>",
+        "name": "mixed",
+        "arguments": {"value": "{\"ready\":true}"}
       }
     ],
-    "reject": []
+    "reject": [
+      "<function name=\"echo\"><param name=\"text\"><![CDATA[X</param></function>",
+      "<function name=\"echo\"><param name=\"text\"><![CDATA[X]]>trailing</param></function>"
+    ]
   },
   {
     "profile": "qwen-coder",

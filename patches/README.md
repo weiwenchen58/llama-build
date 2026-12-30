@@ -88,14 +88,32 @@ conflicting constraints and missing native bindings fail the request.
 
 Use `auto`, `required`, a named function or an allowed subset. `none` disables
 tool sampling. Other tools may use Lark. The same tool cannot use both features.
-The prompt remains unchanged when switching candidate sets. Native tagged
-free-text arguments with only length limits stop at their first closing marker,
-including overlaps. Explicit enumerations and Lark bodies still require a
-lossless encoding. Native codec and compiler limits depend on the template.
-For unrelated tagged tools, parameters with local definitions keep the
-native document binding. A nullable text argument with a native grammar
-override retains that override. Neither exception applies to a tool with
-dynamic constraints or a Lark body.
+The prompt remains unchanged when switching candidate sets. The tagged object
+still controls required fields, order and uniqueness. Each value is compiled
+separately with access to its tool's local `$defs`. Unconstrained free text
+with only static length limits stops at the first complete closing marker,
+including overlap checks. Reserved opening prefixes apply only at the start.
+Dynamic text constraints, explicit candidate languages and Lark bodies require
+a lossless encoding. An encoding error identifies the tool, parameter and
+closing marker. A successful alternate text encoding clears that error.
+A non-text alternative cannot compensate for a missing text encoding.
+
+MiniCPM5 accepts raw text up to `</param>` and CDATA up to the literal
+`]]></param>`. The two closing parts must be adjacent. An isolated `]]>`
+or `</param>` can occur inside CDATA. The full closing marker still cannot
+occur there. This is the model's wire format, not a general XML codec.
+A leading `<![CDATA[` selects the wrapped form. An opener later in raw
+text is ordinary content. In a string/null union, bare `null` is JSON null
+and `<![CDATA[null]]>` is the string `"null"`. In mixed parameters the bare
+object, array, number and boolean prefixes are reserved for the corresponding
+declared JSON types, so the free-text lexer cannot bypass those schemas.
+Use CDATA for conflicting text where available. A template without a second
+string encoding cannot reliably distinguish all such values.
+
+Gemma 4 uses the same codec for either extension. Fixed keys follow the
+template's stable case-insensitive ordering. Bare schema keys that could
+be reinterpreted as quoted keys are rejected. A nested constraint applies
+only to its targeted leaf. A free-text value consumes its own closing token.
 
 The LLGuidance matcher can stop at the last permitted token or after EOS.
 Once it has stopped in an accepting state, its mask permits only EOS. The
@@ -107,7 +125,10 @@ fail the request. The native regression uses the bundled Qwen vocabulary.
 
 Native requests containing a Lark tool body use a finite budget of 2,000,000
 Earley items per mask step. Open text in patch lines can span many token paths.
-Plain JSON parameter constraints retain the upstream budget.
+Requests with parameter constraints alone keep the upstream 50,000-item
+budget. Native sampling uses contiguous literal lexemes and a single bounded
+whitespace lexeme. In auto mode a repeated JSON tool section is optional as
+a whole. Each iteration must contain a call.
 
 A grammar tool has exactly one required string property `input` with
 `additionalProperties: false`. Its `function.input_grammar` is an object with
@@ -160,9 +181,10 @@ supported semantic/codec operations requires an explicit capability extension.
   recursion is retained and encoded as JSON string content when needed.
 - Tagged objects use explicit properties and required fields. Unsupported
   object-level constraints or value codecs fail instead of being dropped.
-- Native value codecs support strings, explicit-property objects, homogeneous
-  arrays and JSON scalar values. Unsupported schema constructs are rejected.
-- Raw/CDATA encodings must represent the entire submitted body language. Each
+- Native value codecs support strings, fixed objects, typed dictionaries,
+  homogeneous arrays, local definitions and supported unions. Gemma rejects
+  a mixture of fixed and schema-valued extra keys in the same dictionary.
+- Strict raw/CDATA encodings must represent the entire submitted language. Each
   retained encoding is checked for complete delimiter and overlap collisions,
   including recursion and ignored text. Reserved native prefixes are checked.
   An unsafe alternative is removed only if another can represent the whole
@@ -184,7 +206,9 @@ supported semantic/codec operations requires an explicit capability extension.
 The existing test runner uses real LLGuidance masks with byte and compound
 synthetic tokens. It checks mixed ordinary/nested schemas, independent body
 languages, repeated calls, decoded arguments, streaming prefixes, invalid output,
-raw delimiter proof and native thinking/prefill. Existing PEG, chat-PEG,
+raw delimiter proof and native thinking/prefill. The full Codex patch grammar
+is exercised with sibling tools on Qwen3-Coder and Qwen3.5. It must still fail on
+MiniCPM5 and Gemma 4 because that language can contain their delimiters. Existing PEG, chat-PEG,
 auto-parser and JSON-schema suites also run without a model.
 
 Freeze the test binary, add a new Jinja template and a case in `formats/tests.json`,
